@@ -889,9 +889,10 @@ LEADER_FABRIC_IP=REPLACE_WITH_RANK0_FABRIC_IP
   -p "Explain why the sky is blue."
 ```
 
-Startup identifies the exact Pro IQ2/Q2 tensor profile, exchanges a protocol-v11
-layout fingerprint, and prints the rank's expert interval and complete memory
-plan before building CUDA artifacts. The admission plan reserves 32 GiB by
+Startup identifies the exact Pro IQ2/Q2 tensor profile, exchanges a
+protocol-v12 layout fingerprint and execution-feature mask, and prints the
+rank's expert interval and complete memory plan before building CUDA artifacts.
+The admission plan reserves 32 GiB by
 default and includes the sharded GGUF spans, aligned artifacts, shared
 workspace, ordered-reduction scratch when enabled, and per-session KV/private
 buffers. Dense Q8 aligned artifacts are an additive exact-mode optimization;
@@ -991,6 +992,24 @@ for staggered resident sessions (2,000 microseconds by default; accepted range
 0 through 60,000,000). Large values are intended for batch acceptance and
 diagnostics because an incomplete batch waits for the deadline and adds that
 delay to every decode step.
+
+DeepSeek Flash and Pro network EP can group the cache-independent FFN half of
+two or more ready sessions with `DS4_CUDA_EP_SESSION_BATCH=1`. Set the variable
+identically on every rank; protocol v12 rejects a mismatch before NCCL starts.
+The path supports routed `IQ2_XXS` gate/up with `Q2_K` down and all-`Q4_K`
+routed layers, reuses the engine-owned `--batched-session` workspace, and keeps
+attention/KV state private to each session. An unsupported graph or tensor
+layout falls back to ordered evaluation before entering a grouped collective.
+Capable plain `ds4` workers automatically enable the shared workspace before
+their first mirrored session; they do not need a server-only batch option.
+GLM 5.2 also uses that exact fallback: its eight-slot monolithic decode graph
+does not share the DeepSeek phased FFN workspace in this delivery.
+
+For per-batch diagnostics, also set `DS4_CUDA_EP_PROFILE=1`. Each rank reports
+rows, owned route pairs, its empty-layer fraction, grouped-kernel time, logical
+collective bytes/time, and end-to-end batch latency. Profiling inserts
+synchronization and route readback, so it should not be used for throughput
+numbers.
 
 The agent and evaluation harness use the same coordinator options:
 
@@ -1430,7 +1449,9 @@ logits as separate session evaluations. The current backend behavior is:
 | --- | --- |
 | Metal, resident DeepSeek Flash | Native shared-expert and QKV batching from two rows upward when supported; ordered fallback otherwise. |
 | Metal, GLM 5.2 | Ordered exact fallback. |
-| CUDA, DeepSeek Flash on a supported multi-GPU TP/EP layout | Native decode and mixed prefill/decode, with exact fallbacks for unsupported kernel shapes. |
+| CUDA, DeepSeek Flash/Pro network EP | Experimental native grouped FFN decode with `DS4_CUDA_EP_SESSION_BATCH=1` for supported IQ2/Q2 and Q4 layouts; ordered fallback otherwise. |
+| CUDA, GLM 5.2 network EP/TP | Ordered exact session-batch fallback. |
+| CUDA, DeepSeek Flash on a supported intra-host multi-GPU TP/EP layout | Native decode and mixed prefill/decode, with exact fallbacks for unsupported kernel shapes. |
 | CUDA single GPU, including DGX Spark | Ordered exact fallback. |
 
 `N` resident sessions allocate `N` KV states, so a context size that fits once

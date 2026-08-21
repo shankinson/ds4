@@ -15497,6 +15497,23 @@ extern "C" int ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(
                  "q8_0 decode rows exact quantize launch")) {
         return 0;
     }
+    const int mma_rc = cuda_q8_mma_try_launch(
+            (float *)out->ptr,
+            reinterpret_cast<const unsigned char *>(wptr),
+            xq, xscale, in_dim, out_dim, n_rows, blocks,
+            blocks, out_dim, 32u);
+    if (mma_rc != 0) {
+        if (mma_rc > 0) {
+            static int logged = 0;
+            if (!logged) {
+                logged = 1;
+                fprintf(stderr,
+                        "ds4: exact Q8 row batch using bit-identical "
+                        "INT8 tensor cores\n");
+            }
+        }
+        return mma_rc > 0;
+    }
     dim3 grid(((unsigned)out_dim + 7u) / 8u, n_rows, 1u);
     matmul_q8_0_preq_warp8_kernel<<<grid, 256>>>(
             (float *)out->ptr,
@@ -15506,7 +15523,81 @@ extern "C" int ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(
                    "q8_0 decode rows exact warp launch");
 }
 
-extern "C" int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
+extern "C" int ds4_gpu_matmul_q8_0_decode_rows_reference_exact_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_rows) {
+    if (!out || !x || !model_map || in_dim == 0u || out_dim == 0u ||
+        n_rows == 0u || weight_offset > model_size ||
+        x->bytes < (uint64_t)n_rows * in_dim * sizeof(float) ||
+        out->bytes < (uint64_t)n_rows * out_dim * sizeof(float)) {
+        return 0;
+    }
+    const uint64_t blocks = (in_dim + 31u) / 32u;
+    if (out_dim > UINT64_MAX / (blocks * 34u)) return 0;
+    const uint64_t weight_bytes = out_dim * blocks * 34u;
+    if (weight_bytes > model_size - weight_offset) return 0;
+
+    const int logical_tier = ds4_tensor_device_idx(out);
+    if (logical_tier < 0 || logical_tier >= g_n_gpus ||
+        ds4_tensor_device_idx(x) != logical_tier) {
+        return 0;
+    }
+    uint64_t aligned_full_out_dim = 0u;
+    uint64_t aligned_row0 = 0u;
+    const char *aligned =
+        (in_dim % 1024u) == 0u && cuda_aligned_q8_enabled()
+            ? cuda_derived_q8_rows(
+                  model_map, weight_offset, weight_bytes,
+                  in_dim, out_dim,
+                  &aligned_full_out_dim, &aligned_row0)
+            : NULL;
+    if (aligned) {
+        bool aligned_ok = true;
+        for (uint32_t row = 0u; row < n_rows;) {
+            const uint32_t batch = n_rows - row > 8u
+                ? 8u : n_rows - row;
+            const int rc = ds4_mmq_q8_0_aligned_dense_vec_rows(
+                    aligned,
+                    (const float *)x->ptr + (uint64_t)row * in_dim,
+                    (float *)out->ptr + (uint64_t)row * out_dim,
+                    (int)aligned_full_out_dim,
+                    (int)aligned_row0,
+                    (int)out_dim,
+                    (int)batch,
+                    (int)in_dim,
+                    cuda_decode_stream());
+            if (rc != 0) {
+                aligned_ok = false;
+                break;
+            }
+            row += batch;
+        }
+        if (aligned_ok) return 1;
+    }
+
+    for (uint32_t row = 0u; row < n_rows; row++) {
+        ds4_gpu_tensor out_row = *out;
+        ds4_gpu_tensor x_row = *x;
+        out_row.ptr = (float *)out->ptr + (uint64_t)row * out_dim;
+        out_row.bytes = out_dim * sizeof(float);
+        x_row.ptr = (float *)x->ptr + (uint64_t)row * in_dim;
+        x_row.bytes = in_dim * sizeof(float);
+        if (!ds4_gpu_matmul_q8_0_tensor(
+                    &out_row, model_map, model_size, weight_offset,
+                    in_dim, out_dim, &x_row, 1u)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int cuda_matmul_q8_0_pair_decode_rows_exact_tensor(
         ds4_gpu_tensor       *out0,
         ds4_gpu_tensor       *out1,
         const void             *model_map,
@@ -15517,7 +15608,8 @@ extern "C" int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
         uint64_t                out0_dim,
         uint64_t                out1_dim,
         const ds4_gpu_tensor *x,
-        uint32_t                n_rows) {
+        uint32_t                n_rows,
+        bool                    allow_mma) {
     if (!out0 || !out1 || !x || !model_map || in_dim == 0u ||
         out0_dim == 0u || out1_dim == 0u || n_rows == 0u ||
         x->bytes < (uint64_t)n_rows * in_dim * sizeof(float) ||
@@ -15568,8 +15660,33 @@ extern "C" int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
         return 0;
     }
     const uint64_t max_out = out0_dim > out1_dim ? out0_dim : out1_dim;
+    if (allow_mma) {
+        int mma_rc = cuda_q8_mma_try_launch(
+                (float *)out0->ptr,
+                reinterpret_cast<const unsigned char *>(w0),
+                xq, xscale, in_dim, out0_dim, n_rows, blocks,
+                blocks, out0_dim, 32u);
+        if (mma_rc < 0) return 0;
+        if (mma_rc > 0) {
+            mma_rc = cuda_q8_mma_try_launch(
+                    (float *)out1->ptr,
+                    reinterpret_cast<const unsigned char *>(w1),
+                    xq, xscale, in_dim, out1_dim, n_rows, blocks,
+                    blocks, out1_dim, 32u);
+            if (mma_rc <= 0) return 0;
+            static int logged = 0;
+            if (!logged) {
+                logged = 1;
+                fprintf(stderr,
+                        "ds4: exact Q8 pair-row batch using bit-identical "
+                        "INT8 tensor cores\n");
+            }
+            return 1;
+        }
+    }
     dim3 grid(((unsigned)max_out + 7u) / 8u, n_rows, 1u);
-    matmul_q8_0_pair_preq_warp8_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+    matmul_q8_0_pair_preq_warp8_kernel<<<
+            grid, 256, 0, cuda_decode_stream()>>>(
             (float *)out0->ptr,
             (float *)out1->ptr,
             reinterpret_cast<const unsigned char *>(w0),
@@ -15578,6 +15695,42 @@ extern "C" int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
             cuda_q8_use_dp4a());
     return cuda_ok(cudaGetLastError(),
                    "q8_0 pair decode rows exact warp launch");
+}
+
+extern "C" int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
+        ds4_gpu_tensor       *out0,
+        ds4_gpu_tensor       *out1,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight0_offset,
+        uint64_t                weight1_offset,
+        uint64_t                in_dim,
+        uint64_t                out0_dim,
+        uint64_t                out1_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_rows) {
+    return cuda_matmul_q8_0_pair_decode_rows_exact_tensor(
+            out0, out1, model_map, model_size,
+            weight0_offset, weight1_offset,
+            in_dim, out0_dim, out1_dim, x, n_rows, true);
+}
+
+extern "C" int ds4_gpu_matmul_q8_0_pair_decode_rows_reference_exact_tensor(
+        ds4_gpu_tensor       *out0,
+        ds4_gpu_tensor       *out1,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight0_offset,
+        uint64_t                weight1_offset,
+        uint64_t                in_dim,
+        uint64_t                out0_dim,
+        uint64_t                out1_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_rows) {
+    return cuda_matmul_q8_0_pair_decode_rows_exact_tensor(
+            out0, out1, model_map, model_size,
+            weight0_offset, weight1_offset,
+            in_dim, out0_dim, out1_dim, x, n_rows, false);
 }
 
 static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
@@ -15838,20 +15991,63 @@ extern "C" int ds4_gpu_matmul_f16_rms_fold_tensor(
     return cublas_ok(st, "f16 rms-fold matmul");
 }
 
+extern "C" int ds4_gpu_matmul_f16_router_rows_reference_exact_tensor(
+        ds4_gpu_tensor *out,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t weight_offset,
+        uint32_t in_dim,
+        uint32_t out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t n_rows) {
+    if (!out || !x || !model_map || n_rows == 0u ||
+        !((in_dim == 4096u && out_dim == 256u) ||
+          (in_dim == 7168u && out_dim == 384u)) ||
+        weight_offset > model_size) {
+        return 0;
+    }
+    const uint64_t weight_bytes =
+        (uint64_t)in_dim * out_dim * sizeof(uint16_t);
+    if (weight_bytes > model_size - weight_offset ||
+        x->bytes < (uint64_t)n_rows * in_dim * sizeof(float) ||
+        out->bytes < (uint64_t)n_rows * out_dim * sizeof(float)) {
+        return 0;
+    }
+    const int logical_tier = ds4_tensor_device_idx(out);
+    if (ds4_tensor_device_idx(x) != logical_tier) return 0;
+    for (uint32_t row = 0u; row < n_rows; row++) {
+        ds4_gpu_tensor out_row = *out;
+        ds4_gpu_tensor x_row = *x;
+        out_row.ptr = (float *)out->ptr + (uint64_t)row * out_dim;
+        out_row.bytes = (uint64_t)out_dim * sizeof(float);
+        x_row.ptr = (float *)x->ptr + (uint64_t)row * in_dim;
+        x_row.bytes = (uint64_t)in_dim * sizeof(float);
+        if (!ds4_gpu_matmul_f16_tensor(
+                    &out_row, model_map, model_size, weight_offset,
+                    in_dim, out_dim, &x_row, 1u)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 extern "C" int ds4_gpu_matmul_f16_router_rows_exact_tensor(
         ds4_gpu_tensor *out,
         const void *model_map,
         uint64_t model_size,
         uint64_t weight_offset,
+        uint32_t in_dim,
+        uint32_t out_dim,
         const ds4_gpu_tensor *x,
         uint32_t n_rows) {
-    const uint64_t in_dim = 4096u;
-    const uint64_t out_dim = 256u;
     if (!out || !x || !model_map || n_rows == 0u ||
+        !((in_dim == 4096u && out_dim == 256u) ||
+          (in_dim == 7168u && out_dim == 384u)) ||
         weight_offset > model_size) {
         return 0;
     }
-    const uint64_t weight_bytes = in_dim * out_dim * sizeof(uint16_t);
+    const uint64_t weight_bytes =
+        (uint64_t)in_dim * out_dim * sizeof(uint16_t);
     if (weight_bytes > model_size - weight_offset ||
         x->bytes < (uint64_t)n_rows * in_dim * sizeof(float) ||
         out->bytes < (uint64_t)n_rows * out_dim * sizeof(float)) {
@@ -20464,6 +20660,91 @@ moe_gate_up_mid_decode_lut_owned_qwarp32_aligned_kernel(
     }
 }
 
+/* Exact-Q8_K multi-row twin of the ownership decode kernel above.  One CUDA
+ * block still owns one routed (row, slot) pair, so the reduction and float
+ * epilogue are byte-for-byte the single-row arithmetic.  The only additional
+ * indexing selects the pair's activation row.  This is deliberately separate
+ * from the one-row kernel so the established decode hot path is unchanged. */
+__global__ static void
+moe_gate_up_mid_decode_lut_owned_qwarp32_aligned_rows_kernel(
+        float *gate_out,
+        float *up_out,
+        float *mid_out,
+        const uint16_t *gate_dq,
+        const uint2 *gate_qs,
+        const uint16_t *up_dq,
+        const uint2 *up_qs,
+        const cuda_block_q8_K *xq,
+        const int32_t *selected,
+        const float *weights,
+        uint32_t xq_blocks,
+        uint32_t expert_mid_dim,
+        uint32_t n_expert,
+        uint32_t expert_base,
+        uint32_t expert_count,
+        uint32_t write_aux,
+        float clamp) {
+    const uint32_t lane = threadIdx.x & 7u;
+    const uint32_t row_lane = threadIdx.x >> 3u;
+    const uint32_t pair = blockIdx.y;
+    const uint32_t tok = pair / n_expert;
+    uint32_t expert = 0u;
+    if (!moe_owned_local_expert(selected[pair], expert_base, expert_count,
+                                &expert)) {
+        return;
+    }
+    const cuda_block_q8_K *xqb = xq + (uint64_t)tok * xq_blocks;
+    __shared__ cuda_block_q8_K sxq[16];
+    __shared__ uint64_t s_iq2_grid[256];
+    __shared__ uint8_t s_iq2_signs[128];
+    if (xq_blocks <= 16u) {
+        for (uint32_t i = threadIdx.x; i < xq_blocks; i += blockDim.x) {
+            sxq[i] = xqb[i];
+        }
+    }
+    for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) {
+        s_iq2_grid[i] = cuda_iq2xxs_grid[i];
+    }
+    for (uint32_t i = threadIdx.x; i < 128u; i += blockDim.x) {
+        s_iq2_signs[i] = cuda_ksigns_iq2xs[i];
+    }
+    __syncthreads();
+    if (xq_blocks <= 16u) xqb = sxq;
+    for (uint32_t rr = 0; rr < MOE_DECODE_ROW_TILES; rr++) {
+        const uint32_t row = blockIdx.x * MOE_DECODE_ROWS_PER_BLOCK +
+                             row_lane + rr * 32u;
+        if (row >= expert_mid_dim) continue;
+        const uint64_t row_block =
+            ((uint64_t)expert * expert_mid_dim + row) * xq_blocks;
+        float gate = 0.0f;
+        float up = 0.0f;
+        for (uint32_t b = lane; b < xq_blocks; b += 8u) {
+            gate += dev_dot_iq2_xxs_q8_K_block_lut_aligned(
+                gate_dq, gate_qs, row_block + b, xqb + b,
+                s_iq2_grid, s_iq2_signs);
+            up += dev_dot_iq2_xxs_q8_K_block_lut_aligned(
+                up_dq, up_qs, row_block + b, xqb + b,
+                s_iq2_grid, s_iq2_signs);
+        }
+        gate = quarter_warp_sum_f32(gate, lane);
+        up = quarter_warp_sum_f32(up, lane);
+        if (lane == 0u) {
+            if (clamp > 1.0e-6f) {
+                if (gate > clamp) gate = clamp;
+                if (up > clamp) up = clamp;
+                if (up < -clamp) up = -clamp;
+            }
+            const uint64_t off = (uint64_t)pair * expert_mid_dim + row;
+            if (write_aux) {
+                gate_out[off] = gate;
+                up_out[off] = up;
+            }
+            mid_out[off] = (gate / (1.0f + expf(-gate))) * up *
+                           weights[pair];
+        }
+    }
+}
+
 __global__ static void moe_count_sorted_pairs_kernel(
         uint32_t *counts,
         const int32_t *selected,
@@ -21588,17 +21869,19 @@ __global__ static void moe_gate_up_mid_decode_q4K_owned_warp32_noaux_kernel(
         uint32_t xq_blocks,
         uint32_t expert_mid_dim,
         uint32_t n_expert,
+        uint32_t n_tokens,
         uint32_t expert_base,
         uint32_t expert_count,
         float clamp) {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5u);
     uint32_t pair = blockIdx.y;
-    if (row >= expert_mid_dim) return;
+    const uint32_t tok = pair / n_expert;
+    if (row >= expert_mid_dim || tok >= n_tokens) return;
     uint32_t expert = 0u;
     if (!moe_owned_local_expert(selected[pair], expert_base, expert_count,
                                 &expert)) return;
-    const cuda_block_q8_K *xqb = xq;
+    const cuda_block_q8_K *xqb = xq + (uint64_t)tok * xq_blocks;
     __shared__ cuda_block_q8_K sxq[16];
     if (xq_blocks <= 16u) {
         const uint32_t words = xq_blocks * (uint32_t)(sizeof(cuda_block_q8_K) / 4u);
@@ -22206,6 +22489,46 @@ __global__ static void moe_down_owned_slots_qwarp32_aligned_kernel(
     }
 }
 
+/* Multi-row exact ownership down projection.  The slot tensor stays in
+ * canonical [batch row, slot, output] order so the existing grouped NCCL
+ * all-reduce and ordered slot sum can consume it without repacking. */
+__global__ static void moe_down_owned_slots_qwarp32_aligned_rows_kernel(
+        float *down_out,
+        const uint2 *dm2,
+        const int4 *sc4,
+        const uint2 *qs2,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint32_t midq_blocks,
+        uint32_t out_dim,
+        uint32_t expert_base,
+        uint32_t expert_count,
+        uint32_t pair_count) {
+    const uint32_t lane = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    const uint32_t pair = blockIdx.y;
+    if (row >= out_dim || pair >= pair_count) return;
+    uint32_t expert = 0u;
+    if (!moe_owned_local_expert(selected[pair], expert_base, expert_count,
+                                &expert)) {
+        return;
+    }
+    const cuda_block_q8_K *xq = midq + (uint64_t)pair * midq_blocks;
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < midq_blocks; b += 8u) {
+        const uint64_t pair_block =
+            ((uint64_t)expert * (out_dim / 2u) + row / 2u) *
+                midq_blocks +
+            b;
+        acc += dev_dot_q2_K_q8_K_block_aligned(
+            dm2, sc4, qs2, pair_block, row & 1u, xq + b);
+    }
+    acc = quarter_warp_sum_f32(acc, lane);
+    if (lane == 0u) {
+        down_out[(uint64_t)pair * out_dim + row] = acc;
+    }
+}
+
 __global__ static void moe_down_owned_packed_qwarp32_aligned_kernel(
         float *packed_out,
         const uint2 *dm2,
@@ -22332,21 +22655,23 @@ __global__ static void moe_down_q4K_owned_slots_qwarp32_kernel(
         uint64_t down_row_bytes,
         uint32_t midq_blocks,
         uint32_t out_dim,
+        uint32_t n_tokens,
         uint32_t expert_base,
         uint32_t expert_count) {
     const uint32_t lane = threadIdx.x & 7u;
     const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
-    const uint32_t slot = blockIdx.y;
-    if (row >= out_dim || slot >= 6u) return;
+    const uint32_t pair = blockIdx.y;
+    const uint32_t tok = pair / 6u;
+    if (row >= out_dim || tok >= n_tokens) return;
     uint32_t expert = 0;
-    if (!moe_owned_local_expert(selected[slot], expert_base,
+    if (!moe_owned_local_expert(selected[pair], expert_base,
                                 expert_count, &expert)) {
         return;
     }
     const cuda_block_q4_K *wr =
         (const cuda_block_q4_K *)(down_base +
             (uint64_t)expert * down_expert_bytes + (uint64_t)row * down_row_bytes);
-    const cuda_block_q8_K *xq = midq + (uint64_t)slot * midq_blocks;
+    const cuda_block_q8_K *xq = midq + (uint64_t)pair * midq_blocks;
     const bool vec_ok = ((((uintptr_t)down_base | down_row_bytes |
                            down_expert_bytes) & 15u) == 0u);
     float acc = 0.0f;
@@ -22360,7 +22685,7 @@ __global__ static void moe_down_q4K_owned_slots_qwarp32_kernel(
         }
     }
     acc = quarter_warp_sum_f32(acc, lane);
-    if (lane == 0) down_out[(uint64_t)slot * out_dim + row] = acc;
+    if (lane == 0) down_out[(uint64_t)pair * out_dim + row] = acc;
 }
 
 __global__ static void moe_down_q4K_owned_packed_qwarp32_kernel(
@@ -24151,6 +24476,153 @@ __global__ static void moe_down_f32_kernel(
     if (threadIdx.x == 0) down_out[(uint64_t)pair * out_dim + row] = partial[0];
 }
 
+/* Run an exact network-ownership batch directly from the shard-local aligned
+ * IQ2/Q2 artifacts.  The previous exact n_tokens > 1 path derepacked every
+ * resident expert in every layer before touching the selected pairs.  These
+ * row-aware kernels preserve the one-row Q8_K arithmetic while materializing
+ * the same canonical slot tensor expected by the grouped collective. */
+static int routed_moe_owned_aligned_exact_rows(
+        ds4_gpu_tensor *gate,
+        ds4_gpu_tensor *up,
+        ds4_gpu_tensor *mid,
+        ds4_gpu_tensor *down,
+        const char *gate_aligned,
+        const char *up_aligned,
+        const char *down_aligned,
+        uint32_t expert_in_dim,
+        uint32_t expert_mid_dim,
+        uint32_t out_dim,
+        const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
+        uint32_t n_total_expert,
+        uint32_t n_expert,
+        float clamp,
+        const ds4_gpu_tensor *x,
+        uint32_t n_tokens) {
+    if (!gate || !up || !mid || !down || !gate_aligned || !up_aligned ||
+        !down_aligned || !selected || !weights || !x ||
+        expert_in_dim == 0u || expert_mid_dim == 0u || out_dim == 0u ||
+        (expert_in_dim % CUDA_QK_K) != 0u ||
+        (expert_mid_dim % CUDA_QK_K) != 0u || (out_dim & 1u) != 0u ||
+        n_total_expert == 0u || n_expert == 0u || n_tokens < 2u) {
+        return 0;
+    }
+    const uint64_t pair_count64 = (uint64_t)n_tokens * n_expert;
+    if (pair_count64 == 0u || pair_count64 > 65535u) return 0;
+    const uint32_t pair_count = (uint32_t)pair_count64;
+    const uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
+    const uint32_t midq_blocks = expert_mid_dim / CUDA_QK_K;
+    const uint64_t xq_bytes =
+        (uint64_t)n_tokens * xq_blocks * sizeof(cuda_block_q8_K);
+    const uint64_t midq_bytes =
+        pair_count64 * midq_blocks * sizeof(cuda_block_q8_K);
+    const uint64_t mid_bytes =
+        pair_count64 * expert_mid_dim * sizeof(float);
+    const uint64_t slot_bytes = pair_count64 * out_dim * sizeof(float);
+    if (down->bytes < xq_bytes || down->bytes < slot_bytes ||
+        gate->bytes < midq_bytes || mid->bytes < mid_bytes ||
+        x->bytes < (uint64_t)n_tokens * expert_in_dim * sizeof(float) ||
+        selected->bytes < pair_count64 * sizeof(int32_t) ||
+        weights->bytes < pair_count64 * sizeof(float)) {
+        return 0;
+    }
+
+    const uint64_t iq2_blocks =
+        (uint64_t)n_total_expert * expert_mid_dim * xq_blocks;
+    const uint64_t iq2_dq_bytes =
+        (iq2_blocks * sizeof(uint16_t) + 63u) & ~63ull;
+    const uint16_t *gate_dq = (const uint16_t *)gate_aligned;
+    const uint2 *gate_qs =
+        (const uint2 *)(gate_aligned + iq2_dq_bytes);
+    const uint16_t *up_dq = (const uint16_t *)up_aligned;
+    const uint2 *up_qs = (const uint2 *)(up_aligned + iq2_dq_bytes);
+
+    const uint64_t q2_pairs =
+        (uint64_t)n_total_expert * (out_dim / 2u) * midq_blocks;
+    const uint64_t q2_dm_bytes =
+        (q2_pairs * sizeof(uint2) + 63u) & ~63ull;
+    const uint64_t q2_sc_bytes =
+        (q2_pairs * 2u * sizeof(int4) + 63u) & ~63ull;
+    const uint2 *down_dm = (const uint2 *)down_aligned;
+    const int4 *down_sc =
+        (const int4 *)(down_aligned + q2_dm_bytes);
+    const uint2 *down_qs =
+        (const uint2 *)(down_aligned + q2_dm_bytes + q2_sc_bytes);
+
+    const cudaStream_t stream = cuda_decode_stream();
+    cuda_block_q8_K *xq = (cuda_block_q8_K *)down->ptr;
+    const dim3 xq_grid(xq_blocks, n_tokens, 1u);
+    q8_K_quantize_kernel<<<xq_grid, 256, 0, stream>>>(
+        xq, (const float *)x->ptr, expert_in_dim, n_tokens);
+    if (!cuda_ok(cudaGetLastError(),
+                 "owned aligned batch x quantize launch")) {
+        return 0;
+    }
+
+    const dim3 gate_grid(
+            (expert_mid_dim + MOE_DECODE_ROWS_PER_BLOCK - 1u) /
+                MOE_DECODE_ROWS_PER_BLOCK,
+            pair_count, 1u);
+    moe_gate_up_mid_decode_lut_owned_qwarp32_aligned_rows_kernel<<<
+            gate_grid, 256, 0, stream>>>(
+        (float *)gate->ptr,
+        (float *)up->ptr,
+        (float *)mid->ptr,
+        gate_dq,
+        gate_qs,
+        up_dq,
+        up_qs,
+        xq,
+        (const int32_t *)selected->ptr,
+        (const float *)weights->ptr,
+        xq_blocks,
+        expert_mid_dim,
+        n_expert,
+        0u,
+        n_total_expert,
+        0u,
+        clamp);
+    if (!cuda_ok(cudaGetLastError(),
+                 "owned aligned batch gate/up launch")) {
+        return 0;
+    }
+
+    cuda_block_q8_K *midq = (cuda_block_q8_K *)gate->ptr;
+    const dim3 midq_grid(midq_blocks, pair_count, 1u);
+    q8_K_quantize_owned_kernel<<<midq_grid, 256, 0, stream>>>(
+        midq,
+        (const float *)mid->ptr,
+        (const int32_t *)selected->ptr,
+        expert_mid_dim,
+        pair_count,
+        0u,
+        n_total_expert);
+    if (!cuda_ok(cudaGetLastError(),
+                 "owned aligned batch mid quantize launch")) {
+        return 0;
+    }
+
+    /* routed_moe_launch cleared the canonical slot tensor before entering
+     * this helper; xq has now been fully consumed, so down may be overwritten
+     * directly without issuing a second per-layer memset. */
+    const dim3 down_grid((out_dim + 31u) / 32u, pair_count, 1u);
+    moe_down_owned_slots_qwarp32_aligned_rows_kernel<<<
+            down_grid, 256, 0, stream>>>(
+        (float *)down->ptr,
+        down_dm,
+        down_sc,
+        down_qs,
+        midq,
+        (const int32_t *)selected->ptr,
+        midq_blocks,
+        out_dim,
+        0u,
+        n_total_expert,
+        pair_count);
+    return cuda_ok(cudaGetLastError(),
+                   "owned aligned batch down launch");
+}
+
 static int routed_moe_launch(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *gate,
@@ -24232,10 +24704,16 @@ static int routed_moe_launch(
             const cudaStream_t aligned_stream =
                 n_tokens == 1u ? cuda_decode_stream() : (cudaStream_t)0;
             int rc = 0;
+            const bool exact_owned_rows =
+                owned_filtered && n_tokens > 1u && leave_slots &&
+                (!cuda_env_flag_enabled(
+                         "DS4_CUDA_TP_FAST_ALIGNED_EXPERTS", 0) ||
+                 cuda_env_flag_enabled(
+                         "DS4_CUDA_TP_EXACT_RAW_EXPERTS", 0));
             /* MMQ writes only valid assignments.  An ownership rank leaves
              * the six canonical slot rows materialized for NCCL, so clear
-             * non-owned/-1 rows before the aligned kernels fill their local
-             * subset.  The ordinary summed path never observes those rows. */
+             * non-owned/-1 rows once before the aligned kernels fill their
+             * local subset. */
             if (leave_slots) {
                 const uint64_t slot_bytes =
                     (uint64_t)n_tokens * n_expert * out_dim * sizeof(float);
@@ -24244,7 +24722,24 @@ static int routed_moe_launch(
                                  aligned_stream),
                              "aligned owned moe slots clear") ? 0 : -1;
             }
-            if (rc == 0 && n_tokens == 1u) {
+            if (rc == 0 && exact_owned_rows) {
+                if (routed_moe_owned_aligned_exact_rows(
+                        gate, up, mid, down,
+                        gate_aligned, up_aligned, down_aligned,
+                        expert_in_dim, expert_mid_dim, out_dim,
+                        selected, weights, n_total_expert, n_expert,
+                        clamp, x, n_tokens)) {
+                    static int logged_exact_owned_rows = 0;
+                    if (!logged_exact_owned_rows) {
+                        logged_exact_owned_rows = 1;
+                        fprintf(stderr,
+                                "ds4: routed MoE exact batch using direct "
+                                "shard-local aligned CUDA artifacts\n");
+                    }
+                    return 1;
+                }
+                rc = -1;
+            } else if (rc == 0 && n_tokens == 1u) {
                 rc = ds4_mmq_iq2_xxs_aligned_moe_gate_up_mid_vec(
                     gate_aligned, up_aligned,
                     (const float *)x->ptr,
@@ -26266,6 +26761,7 @@ extern "C" int ds4_gpu_routed_moe_one_owned_tensor(
                 xq_blocks,
                 expert_mid_dim,
                 6u,
+                1u,
                 resident_expert_base,
                 resident_expert_count,
                 clamp);
@@ -26356,6 +26852,7 @@ extern "C" int ds4_gpu_routed_moe_one_owned_tensor(
                 down_row_bytes,
                 midq_blocks,
                 out_dim,
+                1u,
                 resident_expert_base,
                 resident_expert_count);
     } else if (aligned_owned && pack_fixed3) {
@@ -26547,6 +27044,162 @@ extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tens
                              layer_index, n_tokens, 1, 0, 0);
 }
 
+/* Multi-row form of the ownership-aware Q4 decode path. Each (token, slot)
+ * block uses the same quantization, dot-product, and reduction order as
+ * ds4_gpu_routed_moe_one_owned_tensor; only independent rows are placed in a
+ * wider launch. */
+static int cuda_routed_moe_q4_batch_owned_exact(
+        ds4_gpu_tensor *gate,
+        ds4_gpu_tensor *mid,
+        ds4_gpu_tensor *down,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t gate_offset,
+        uint64_t up_offset,
+        uint64_t down_offset,
+        uint64_t gate_expert_bytes,
+        uint64_t gate_row_bytes,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t expert_in_dim,
+        uint32_t expert_mid_dim,
+        uint32_t out_dim,
+        const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
+        uint32_t n_total_expert,
+        uint32_t resident_expert_base,
+        uint32_t resident_expert_count,
+        float clamp,
+        const ds4_gpu_tensor *x,
+        uint32_t n_tokens) {
+    if (!gate || !mid || !down || !model_map || !selected || !weights ||
+        !x || n_tokens == 0u || n_total_expert == 0u ||
+        resident_expert_count == 0u || gate_expert_bytes == 0u ||
+        gate_row_bytes == 0u || down_expert_bytes == 0u ||
+        down_row_bytes == 0u || expert_in_dim == 0u ||
+        expert_mid_dim == 0u || out_dim == 0u ||
+        expert_in_dim % CUDA_QK_K != 0u ||
+        expert_mid_dim % CUDA_QK_K != 0u ||
+        resident_expert_base >= n_total_expert ||
+        resident_expert_count > n_total_expert - resident_expert_base) {
+        return 0;
+    }
+    const uint64_t pair_count = (uint64_t)n_tokens * 6u;
+    if (pair_count > 65535u ||
+        selected->bytes < pair_count * sizeof(int32_t) ||
+        weights->bytes < pair_count * sizeof(float) ||
+        x->bytes < (uint64_t)n_tokens * expert_in_dim * sizeof(float) ||
+        resident_expert_base > UINT64_MAX / gate_expert_bytes ||
+        resident_expert_count > UINT64_MAX / gate_expert_bytes ||
+        resident_expert_base > UINT64_MAX / down_expert_bytes ||
+        resident_expert_count > UINT64_MAX / down_expert_bytes) {
+        return 0;
+    }
+
+    const uint64_t gate_shift =
+        (uint64_t)resident_expert_base * gate_expert_bytes;
+    const uint64_t down_shift =
+        (uint64_t)resident_expert_base * down_expert_bytes;
+    const uint64_t gate_bytes =
+        (uint64_t)resident_expert_count * gate_expert_bytes;
+    const uint64_t down_bytes =
+        (uint64_t)resident_expert_count * down_expert_bytes;
+    if (gate_offset > model_size || gate_shift > model_size - gate_offset ||
+        gate_bytes > model_size - gate_offset - gate_shift ||
+        up_offset > model_size || gate_shift > model_size - up_offset ||
+        gate_bytes > model_size - up_offset - gate_shift ||
+        down_offset > model_size || down_shift > model_size - down_offset ||
+        down_bytes > model_size - down_offset - down_shift) {
+        return 0;
+    }
+
+    const uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
+    const uint32_t midq_blocks = expert_mid_dim / CUDA_QK_K;
+    const uint64_t xq_bytes =
+        (uint64_t)n_tokens * xq_blocks * sizeof(cuda_block_q8_K);
+    const uint64_t midq_bytes =
+        pair_count * midq_blocks * sizeof(cuda_block_q8_K);
+    const uint64_t mid_bytes =
+        pair_count * expert_mid_dim * sizeof(float);
+    const uint64_t slots_bytes = pair_count * out_dim * sizeof(float);
+    if (gate->bytes < midq_bytes || mid->bytes < mid_bytes ||
+        down->bytes < xq_bytes || down->bytes < slots_bytes) {
+        return 0;
+    }
+
+    const int logical_tier = ds4_tensor_device_idx(down);
+    if (logical_tier < 0 || logical_tier >= g_n_gpus ||
+        ds4_tensor_device_idx(gate) != logical_tier ||
+        ds4_tensor_device_idx(mid) != logical_tier ||
+        ds4_tensor_device_idx(selected) != logical_tier ||
+        ds4_tensor_device_idx(weights) != logical_tier ||
+        ds4_tensor_device_idx(x) != logical_tier) {
+        return 0;
+    }
+    const char *gate_w = (const char *)cuda_resolve_weight_ptr(
+            model_map, gate_offset + gate_shift, gate_bytes,
+            logical_tier, "moe_q4_batch_owned_gate");
+    const char *up_w = (const char *)cuda_resolve_weight_ptr(
+            model_map, up_offset + gate_shift, gate_bytes,
+            logical_tier, "moe_q4_batch_owned_up");
+    const char *down_w = (const char *)cuda_resolve_weight_ptr(
+            model_map, down_offset + down_shift, down_bytes,
+            logical_tier, "moe_q4_batch_owned_down");
+    if (!gate_w || !up_w || !down_w) return 0;
+
+    cuda_block_q8_K *xq = (cuda_block_q8_K *)down->ptr;
+    cuda_block_q8_K *midq = (cuda_block_q8_K *)gate->ptr;
+    const dim3 xq_grid(xq_blocks, n_tokens, 1u);
+    q8_K_quantize_kernel<<<xq_grid, 256, 0, cuda_decode_stream()>>>(
+            xq, (const float *)x->ptr, expert_in_dim, n_tokens);
+    if (!cuda_ok(cudaGetLastError(),
+                 "Q4 batch-owned input quantize launch")) {
+        return 0;
+    }
+
+    const dim3 gate_grid(
+            (expert_mid_dim + 7u) / 8u, (uint32_t)pair_count, 1u);
+    moe_gate_up_mid_decode_q4K_owned_warp32_noaux_kernel<<<
+            gate_grid, 256, 0, cuda_decode_stream()>>>(
+            (float *)mid->ptr, gate_w, up_w, xq,
+            (const int32_t *)selected->ptr,
+            (const float *)weights->ptr,
+            gate_expert_bytes, gate_row_bytes,
+            xq_blocks, expert_mid_dim, 6u, n_tokens,
+            resident_expert_base, resident_expert_count, clamp);
+    if (!cuda_ok(cudaGetLastError(),
+                 "Q4 batch-owned gate/up launch")) {
+        return 0;
+    }
+
+    const dim3 midq_grid(midq_blocks, (uint32_t)pair_count, 1u);
+    q8_K_quantize_owned_kernel<<<
+            midq_grid, 256, 0, cuda_decode_stream()>>>(
+            midq, (const float *)mid->ptr,
+            (const int32_t *)selected->ptr,
+            expert_mid_dim, (uint32_t)pair_count,
+            resident_expert_base, resident_expert_count);
+    if (!cuda_ok(cudaGetLastError(),
+                 "Q4 batch-owned mid quantize launch") ||
+        !cuda_ok(cudaMemsetAsync(
+                    down->ptr, 0, slots_bytes, cuda_decode_stream()),
+                 "Q4 batch-owned down slots clear")) {
+        return 0;
+    }
+
+    const dim3 down_grid(
+            (out_dim + 31u) / 32u, (uint32_t)pair_count, 1u);
+    moe_down_q4K_owned_slots_qwarp32_kernel<<<
+            down_grid, 256, 0, cuda_decode_stream()>>>(
+            (float *)down->ptr, down_w, midq,
+            (const int32_t *)selected->ptr,
+            down_expert_bytes, down_row_bytes,
+            midq_blocks, out_dim, n_tokens,
+            resident_expert_base, resident_expert_count);
+    return cuda_ok(cudaGetLastError(),
+                   "Q4 batch-owned down launch");
+}
+
 extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *gate,
@@ -26595,6 +27248,18 @@ extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
         selected->bytes < pair_count * sizeof(int32_t) ||
         weights->bytes < pair_count * sizeof(float)) {
         return 0;
+    }
+    if (gate_type == 12u && down_type == 12u && leave_slots &&
+        n_expert == 6u) {
+        return cuda_routed_moe_q4_batch_owned_exact(
+                gate, mid, down, model_map, model_size,
+                gate_offset, up_offset, down_offset,
+                gate_expert_bytes, gate_row_bytes,
+                down_expert_bytes, down_row_bytes,
+                expert_in_dim, expert_mid_dim, out_dim,
+                selected, weights, n_total_expert,
+                resident_expert_base, resident_expert_count,
+                clamp, x, n_tokens);
     }
     const uint64_t gate_shift =
         (uint64_t)resident_expert_base * gate_expert_bytes;

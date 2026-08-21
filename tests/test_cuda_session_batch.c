@@ -11,6 +11,13 @@
  *
  * Run with:
  *   DS4_TEST_MODEL=/path/to/model.gguf make test-cuda-session-batch
+ *
+ * A model-backed network EP run starts one process per rank. Set
+ * DS4_TEST_TP_MODE=worker with DS4_TEST_TP_RANK=1..N-1 on the workers, then
+ * DS4_TEST_TP_MODE=leader on rank 0. The test enables the grouped EP feature,
+ * requires a features=0x1 handshake for capable models, and asserts that the
+ * native grouped path executed on the leader. Set
+ * DS4_TEST_EP_SESSION_BATCH=0 on every rank to benchmark the ordered control.
  * Set DS4_TEST_SERVER_PREFILL=1 to exercise the progress-split prefill path
  * used by ds4-server.
  */
@@ -18,6 +25,7 @@
 #include "ds4.h"
 #include "ds4_gpu_args.h"
 #include "ds4_gpu_mgpu.h"
+#include "ds4_tp.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -28,7 +36,8 @@
 
 #define DEFAULT_SESSION_COUNT 8
 #define MAX_SESSION_COUNT 16
-#define DECODE_STEPS 24
+#define DEFAULT_DECODE_STEPS 24
+#define MAX_DECODE_STEPS 24
 #define TEST_CTX 1024
 
 static const char *prompts[] = {
@@ -66,6 +75,20 @@ static void display_progress_noop(void *ud, const char *event,
     (void)total;
 }
 
+static int env_int(const char *name, int fallback, int min_value,
+                   int max_value) {
+    const char *value = getenv(name);
+    if (!value || !value[0]) return fallback;
+    char *end = NULL;
+    long parsed = strtol(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < min_value ||
+        parsed > max_value) {
+        fprintf(stderr, "FAIL: invalid %s=%s\n", name, value);
+        exit(1);
+    }
+    return (int)parsed;
+}
+
 static void fail(const char *what, int session, int step) {
     fprintf(stderr, "FAIL: %s session=%d step=%d\n", what, session, step);
     exit(1);
@@ -82,10 +105,12 @@ static void compare_frontier(ds4_session *control, const float *expected,
     float max_abs = 0.0f;
     int different = 0;
     for (int i = 0; i < vocab; i++) {
-        float d = fabsf(actual[i] - expected[i]);
-        if (memcmp(&actual[i], &expected[i], sizeof(float)) != 0) different++;
-        if (!isfinite(d)) d = INFINITY;
-        if (d > max_abs) max_abs = d;
+        if (memcmp(&actual[i], &expected[i], sizeof(float)) != 0) {
+            float d = fabsf(actual[i] - expected[i]);
+            different++;
+            if (!isfinite(d)) d = INFINITY;
+            if (d > max_abs) max_abs = d;
+        }
     }
     if (max_abs > *worst_abs) *worst_abs = max_abs;
     *nonexact += different;
@@ -108,6 +133,33 @@ int main(void) {
         return 1;
     }
     const bool server_prefill = getenv("DS4_TEST_SERVER_PREFILL") != NULL;
+    const int decode_steps = env_int("DS4_TEST_DECODE_STEPS",
+                                     DEFAULT_DECODE_STEPS, 1,
+                                     MAX_DECODE_STEPS);
+
+    const char *tp_mode = getenv("DS4_TEST_TP_MODE");
+    const bool tp_leader = tp_mode && strcmp(tp_mode, "leader") == 0;
+    const bool tp_worker = tp_mode && strcmp(tp_mode, "worker") == 0;
+    if (tp_mode && tp_mode[0] && !tp_leader && !tp_worker) {
+        fprintf(stderr, "FAIL: invalid DS4_TEST_TP_MODE=%s\n", tp_mode);
+        return 1;
+    }
+    const bool network_ep = tp_leader || tp_worker;
+    const int ep_session_batch = env_int(
+            "DS4_TEST_EP_SESSION_BATCH", 1, 0, 1);
+    const int tp_world = env_int("DS4_TEST_TP_WORLD", 4, 2,
+                                 (int)DS4_TP_MAX_WORLD);
+    const int tp_port = env_int("DS4_TEST_TP_PORT", 19453, 1, 65535);
+    const int tp_rank = tp_worker
+        ? env_int("DS4_TEST_TP_RANK", -1, 1, tp_world - 1) : 0;
+    if (tp_worker && tp_rank < 1) {
+        fprintf(stderr, "FAIL: DS4_TEST_TP_RANK is required for worker mode\n");
+        return 1;
+    }
+    if (network_ep) {
+        setenv("DS4_CUDA_EP_SESSION_BATCH",
+               ep_session_batch ? "1" : "0", 1);
+    }
 
     int session_count = DEFAULT_SESSION_COUNT;
     const char *session_count_env = getenv("DS4_TEST_SESSION_COUNT");
@@ -155,29 +207,85 @@ int main(void) {
 
     setenv("DS4_CUDA_SESSION_BATCH_MOE", "1", 1);
 
-    ds4_gpu_config gpu_cfg = {0};
-    bool skip_cuda = false;
     char err[256] = {0};
-    if (parse_gpu_vram_arg("auto", "0,2,4,6,1,3,5,7",
-                           &gpu_cfg, &skip_cuda, err, sizeof(err)) != 0 ||
-        skip_cuda) {
-        fprintf(stderr, "FAIL: GPU configuration: %s\n", err);
-        return 1;
-    }
-
     ds4_engine_options opt = {
         .model_path = model,
         .backend = DS4_BACKEND_CUDA,
         .n_threads = 1,
-        .cuda_tensor_parallel = true,
+        .context_size = test_ctx,
+        .cuda_tensor_parallel = !network_ep,
         .share_session_prefill_workspace = true,
         .placement_ctx_hint = (uint32_t)test_ctx,
+        .placement_session_count_hint = session_count,
     };
+    if (network_ep) {
+        opt.tp = (ds4_tp_options) {
+            .role = tp_worker ? DS4_TP_WORKER : DS4_TP_LEADER,
+            .requested = true,
+            .expert_only = true,
+            .listen_host = getenv("DS4_TEST_TP_LISTEN_HOST"),
+            .listen_port = tp_port,
+            .leader_host = getenv("DS4_TEST_TP_LEADER_HOST"),
+            .leader_port = tp_port,
+            .world_size = (uint32_t)tp_world,
+            .rank = (uint32_t)tp_rank,
+            .rank_set = true,
+            .transport = DS4_TP_TRANSPORT_NCCL,
+        };
+        if (tp_leader && (!opt.tp.listen_host || !opt.tp.listen_host[0])) {
+            opt.tp.listen_host = "0.0.0.0";
+        }
+        if (tp_worker && (!opt.tp.leader_host || !opt.tp.leader_host[0])) {
+            fprintf(stderr,
+                    "FAIL: DS4_TEST_TP_LEADER_HOST is required for worker mode\n");
+            return 1;
+        }
+    }
     ds4_engine *engine = NULL;
-    if (ds4_engine_create_with_gpu_config(&engine, &opt, &gpu_cfg) != 0) {
-        fprintf(stderr, "FAIL: engine open\n");
+    if (network_ep) {
+        if (ds4_engine_open(&engine, &opt) != 0) {
+            fprintf(stderr, "FAIL: network EP engine open\n");
+            return 1;
+        }
+    } else {
+        ds4_gpu_config gpu_cfg = {0};
+        bool skip_cuda = false;
+        const char *gpu_devices = getenv("DS4_TEST_GPU_DEVICES");
+        if (!gpu_devices || !gpu_devices[0]) {
+            gpu_devices = "0,2,4,6,1,3,5,7";
+        }
+        if (parse_gpu_vram_arg("auto", gpu_devices,
+                               &gpu_cfg, &skip_cuda,
+                               err, sizeof(err)) != 0 || skip_cuda) {
+            fprintf(stderr, "FAIL: GPU configuration: %s\n", err);
+            return 1;
+        }
+        if (ds4_engine_create_with_gpu_config(
+                &engine, &opt, &gpu_cfg) != 0) {
+            fprintf(stderr, "FAIL: engine open\n");
+            return 1;
+        }
+    }
+    if (tp_worker) {
+        const int worker_rc = ds4_tp_worker_run(
+                engine, &opt.tp, (uint32_t)test_ctx);
+        ds4_engine_close(engine);
+        return worker_rc;
+    }
+
+    ds4_tp *tp = NULL;
+    if (tp_leader && !ds4_tp_leader_bind(
+            engine, &opt.tp, (uint32_t)test_ctx,
+            &tp, err, sizeof(err))) {
+        fprintf(stderr, "FAIL: network EP leader bind: %s\n", err);
+        ds4_engine_close(engine);
         return 1;
     }
+    const bool grouped_model_capable =
+        tp_leader && ep_session_batch != 0 &&
+        ds4_engine_cuda_ep_session_batch_capable(engine);
+    const uint64_t grouped_batches_before =
+        ds4_test_ep_session_batch_count();
 
     ds4_session *batched[MAX_SESSION_COUNT] = {0};
     ds4_tokens prompt[MAX_SESSION_COUNT] = {0};
@@ -191,7 +299,7 @@ int main(void) {
             fprintf(stderr,
                     "test_cuda_session_batch long prompt session=%d tokens=%d\n",
                     i, prompt[i].len);
-            if (prompt[i].len + DECODE_STEPS >= test_ctx) {
+            if (prompt[i].len + decode_steps >= test_ctx) {
                 fail("long prompt exceeds decode context", i, -1);
             }
         }
@@ -209,7 +317,8 @@ int main(void) {
     }
 
     const int vocab = ds4_engine_vocab_size(engine);
-    const size_t frontiers = (size_t)(DECODE_STEPS + 1) * (size_t)session_count;
+    const size_t frontiers =
+        (size_t)(decode_steps + 1) * (size_t)session_count;
     float *expected = malloc(frontiers * (size_t)vocab * sizeof(*expected));
     int *expected_argmax = malloc(frontiers * sizeof(*expected_argmax));
     float *actual = malloc((size_t)vocab * sizeof(*actual));
@@ -222,7 +331,7 @@ int main(void) {
     uint64_t evaluated_rows = 0;
     double evaluated_ms = 0.0;
     const bool power_of_two = (session_count & (session_count - 1)) == 0;
-    for (int step = 0; step <= DECODE_STEPS; step++) {
+    for (int step = 0; step <= decode_steps; step++) {
         int tokens[MAX_SESSION_COUNT];
         for (int i = 0; i < session_count; i++) {
             const size_t frontier =
@@ -235,7 +344,7 @@ int main(void) {
             tokens[i] = ds4_session_argmax(batched[i]);
             expected_argmax[frontier] = tokens[i];
         }
-        if (step == DECODE_STEPS) break;
+        if (step == decode_steps) break;
 
         const int group = !power_of_two ? session_count :
                           step % 3 == 0 ? session_count :
@@ -285,20 +394,27 @@ int main(void) {
         batched[i] = NULL;
     }
 
+    const uint64_t grouped_batches =
+        ds4_test_ep_session_batch_count() - grouped_batches_before;
+    if (grouped_model_capable && grouped_batches == 0u) {
+        fail("capable network EP model did not execute grouped decode", -1, -1);
+    }
+
     if (getenv("DS4_TEST_BATCH_ONLY") != NULL) {
         const size_t logits_bytes =
             frontiers * (size_t)vocab * sizeof(*expected);
         fprintf(stderr,
                 "test_cuda_session_batch PASS batch-only sessions=%d steps=%d "
                 "frontier0_hash=%016llx logit_hash=%016llx "
-                "argmax_hash=%016llx\n",
-                session_count, DECODE_STEPS,
+                "argmax_hash=%016llx grouped_batches=%llu\n",
+                session_count, decode_steps,
                 (unsigned long long)hash_bytes(
                     expected,
                     (size_t)session_count * (size_t)vocab * sizeof(*expected)),
                 (unsigned long long)hash_bytes(expected, logits_bytes),
                 (unsigned long long)hash_bytes(
-                    expected_argmax, frontiers * sizeof(*expected_argmax)));
+                    expected_argmax, frontiers * sizeof(*expected_argmax)),
+                (unsigned long long)grouped_batches);
         free(actual);
         free(expected_argmax);
         free(expected);
@@ -306,6 +422,7 @@ int main(void) {
             ds4_tokens_free(&prompt[i]);
         }
         free(long_prompt);
+        if (tp) ds4_tp_leader_shutdown(engine, &tp);
         ds4_engine_close(engine);
         return 0;
     }
@@ -326,14 +443,14 @@ int main(void) {
             fprintf(stderr, "FAIL: control prefill session=%d: %s\n", i, err);
             return 1;
         }
-        for (int step = 0; step <= DECODE_STEPS; step++) {
+        for (int step = 0; step <= decode_steps; step++) {
             const size_t frontier =
                 (size_t)step * (size_t)session_count + (size_t)i;
             compare_frontier(control,
                              expected + frontier * (size_t)vocab,
                              expected_argmax[frontier], actual, vocab,
                              i, step, &worst_abs, &nonexact);
-            if (step < DECODE_STEPS &&
+            if (step < decode_steps &&
                 ds4_session_eval(control, expected_argmax[frontier],
                                  err, sizeof(err)) != 0) {
                 fprintf(stderr,
@@ -347,8 +464,9 @@ int main(void) {
 
     fprintf(stderr,
             "test_cuda_session_batch PASS sessions=%d steps=%d "
-            "worst_logit_abs=%g nonexact_logits=%d\n",
-            session_count, DECODE_STEPS, worst_abs, nonexact);
+            "worst_logit_abs=%g nonexact_logits=%d grouped_batches=%llu\n",
+            session_count, decode_steps, worst_abs, nonexact,
+            (unsigned long long)grouped_batches);
 
     free(actual);
     free(expected_argmax);
@@ -357,6 +475,7 @@ int main(void) {
         ds4_tokens_free(&prompt[i]);
     }
     free(long_prompt);
+    if (tp) ds4_tp_leader_shutdown(engine, &tp);
     ds4_engine_close(engine);
     return 0;
 }

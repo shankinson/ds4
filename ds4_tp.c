@@ -69,6 +69,7 @@ typedef struct {
     uint32_t gate_slot_start;
     uint32_t gate_slot_step;
     uint32_t gates_per_token;
+    uint32_t execution_flags;
 } ds4_tp_hello_fixed;
 
 typedef struct {
@@ -1435,6 +1436,7 @@ static int tp_hello_exchange_fd(ds4_tp *tp, int fd,
         .gate_slot_start = id->gate_slot_start,
         .gate_slot_step = id->gate_slot_step,
         .gates_per_token = id->gates_per_token,
+        .execution_flags = id->execution_flags,
     };
     ds4_tp_hello_fixed theirs = {0};
     const size_t version_prefix_bytes = 2u * sizeof(uint32_t);
@@ -1483,6 +1485,13 @@ static int tp_hello_exchange_fd(ds4_tp *tp, int fd,
         tp_set_err(err, errlen,
                    "tp hello: parallel mode mismatch (local expert_only=%u, peer=%u)",
                    mine.expert_only, theirs.expert_only);
+        return 0;
+    }
+    if (theirs.execution_flags != mine.execution_flags) {
+        tp_set_err(err, errlen,
+                   "tp hello: execution feature mismatch "
+                   "(local=0x%x, peer=0x%x)",
+                   mine.execution_flags, theirs.execution_flags);
         return 0;
     }
     if (mine.ctx_size == 0 || theirs.ctx_size == 0) {
@@ -1695,10 +1704,11 @@ int ds4_tp_create(
     if (listener >= 0) close(listener);
     fprintf(stderr,
             "ds4-tp: rank %d/%u ready, profile=%s, layout=%016llx, "
-            "transport=%s\n",
+            "features=0x%x, transport=%s\n",
             tp->rank, tp->world,
             ds4_quant_profile_name((ds4_quant_profile)id->quant_profile),
             (unsigned long long)id->layout_fingerprint,
+            id->execution_flags,
             tp->collective_active ? "nccl" :
             tp->rdma_active ? "rdma" : "tcp");
     *out = tp;
@@ -2485,7 +2495,9 @@ static int tp_worker_send_logits(ds4_tp *tp, ds4_session *session,
 }
 
 static ds4_tp_identity tp_engine_identity(ds4_engine *engine,
+                                           const ds4_tp_options *opt,
                                            uint32_t ctx_size) {
+    const char *ep_batch = getenv("DS4_CUDA_EP_SESSION_BATCH");
     ds4_tp_identity id = {
         .gguf_bytes = ds4_engine_model_bytes(engine),
         .layout_fingerprint = ds4_engine_layout_fingerprint(engine),
@@ -2496,6 +2508,11 @@ static ds4_tp_identity tp_engine_identity(ds4_engine *engine,
         .quant_bits = (uint32_t)ds4_engine_routed_quant_bits(engine),
         .quant_profile = (uint32_t)ds4_engine_quant_profile(engine),
         .ctx_size = ctx_size,
+        .execution_flags = opt && opt->expert_only &&
+            ep_batch && ep_batch[0] &&
+            strcmp(ep_batch, "0") != 0 &&
+            ds4_engine_cuda_ep_session_batch_capable(engine)
+                ? DS4_TP_EXEC_CUDA_EP_SESSION_BATCH : 0u,
     };
     ds4_engine_tp_gate_schedule(engine,
                                 &id.gate_slot_start,
@@ -2513,7 +2530,7 @@ int ds4_tp_leader_bind(ds4_engine *engine, const ds4_tp_options *opt,
         return 0;
     }
     *out = NULL;
-    ds4_tp_identity id = tp_engine_identity(engine, ctx_size);
+    ds4_tp_identity id = tp_engine_identity(engine, opt, ctx_size);
     ds4_tp *tp = NULL;
     if (!ds4_tp_create(&tp, opt, &id, err, errlen)) return 0;
     if (!ds4_engine_tp_bind(engine, tp, err, errlen)) {
@@ -2538,7 +2555,7 @@ void ds4_tp_leader_shutdown(ds4_engine *engine, ds4_tp **tp_ptr) {
 int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt,
                       uint32_t ctx_size) {
     char err[256] = "";
-    ds4_tp_identity id = tp_engine_identity(engine, ctx_size);
+    ds4_tp_identity id = tp_engine_identity(engine, opt, ctx_size);
 
     ds4_tp *tp = NULL;
     if (!ds4_tp_create(&tp, opt, &id, err, sizeof(err))) {

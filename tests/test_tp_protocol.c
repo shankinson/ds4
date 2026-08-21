@@ -48,6 +48,13 @@ static ds4_tp_identity test_identity(uint32_t ctx_size) {
     };
 }
 
+static ds4_tp_identity test_identity_with_features(
+        uint32_t ctx_size, uint32_t execution_flags) {
+    ds4_tp_identity id = test_identity(ctx_size);
+    id.execution_flags = execution_flags;
+    return id;
+}
+
 static void child_error(uint32_t rank, const char *what, const char *detail,
                         int code) {
     fprintf(stderr, "test_tp_protocol: rank %u %s%s%s\n",
@@ -57,7 +64,7 @@ static void child_error(uint32_t rank, const char *what, const char *detail,
 }
 
 static void run_success_worker(uint32_t rank, uint32_t world, int port,
-                               bool expert_only) {
+                               bool expert_only, uint32_t execution_flags) {
     alarm(30);
     /* Make the highest rank connect first and rank 1 last. The leader must
      * index peers by their advertised rank rather than accept order. */
@@ -73,7 +80,8 @@ static void run_success_worker(uint32_t rank, uint32_t world, int port,
         .rank_set = true,
         .transport = DS4_TP_TRANSPORT_NCCL,
     };
-    const ds4_tp_identity id = test_identity(4096u);
+    const ds4_tp_identity id =
+        test_identity_with_features(4096u, execution_flags);
     char err[256] = "";
     ds4_tp *tp = NULL;
     if (!ds4_tp_create(&tp, &opt, &id, err, sizeof(err))) {
@@ -242,13 +250,17 @@ static void terminate_workers(pid_t *pids, uint32_t count) {
     (void)wait_workers(pids, count);
 }
 
-static int run_success_case(uint32_t world, bool expert_only) {
+static int run_success_case(uint32_t world, bool expert_only,
+                            uint32_t execution_flags) {
     const int port = reserve_loopback_port();
     if (port <= 0) return 0;
     pid_t pids[DS4_TP_MAX_WORLD - 1u] = {0};
     for (uint32_t rank = 1; rank < world; rank++) {
         const pid_t pid = fork();
-        if (pid == 0) run_success_worker(rank, world, port, expert_only);
+        if (pid == 0) {
+            run_success_worker(rank, world, port, expert_only,
+                               execution_flags);
+        }
         if (pid < 0) {
             terminate_workers(pids, rank - 1u);
             return 0;
@@ -268,7 +280,8 @@ static int run_success_case(uint32_t world, bool expert_only) {
         .rank_set = true,
         .transport = DS4_TP_TRANSPORT_NCCL,
     };
-    const ds4_tp_identity id = test_identity(4096u);
+    const ds4_tp_identity id =
+        test_identity_with_features(4096u, execution_flags);
     char err[256] = "";
     ds4_tp *tp = NULL;
     if (!ds4_tp_create(&tp, &opt, &id, err, sizeof(err))) {
@@ -357,8 +370,10 @@ static int run_success_case(uint32_t world, bool expert_only) {
     if (!wait_workers(pids, world - 1u)) ok = 0;
     alarm(0);
     if (ok) {
-        fprintf(stderr, "test_tp_protocol: %u-rank %s path OK\n",
-                world, expert_only ? "expert" : "tensor");
+        fprintf(stderr,
+                "test_tp_protocol: %u-rank %s path features=0x%x OK\n",
+                world, expert_only ? "expert" : "tensor",
+                execution_flags);
     }
     return ok;
 }
@@ -534,6 +549,7 @@ typedef enum {
     TEST_MISMATCH_CONTEXT,
     TEST_MISMATCH_QUANT_PROFILE,
     TEST_MISMATCH_LAYOUT,
+    TEST_MISMATCH_EXECUTION_FEATURE,
     TEST_MISMATCH_WORLD,
     TEST_MISMATCH_MODE,
 } test_mismatch_kind;
@@ -550,6 +566,9 @@ static void mutate_mismatch(test_mismatch_kind kind,
         break;
     case TEST_MISMATCH_LAYOUT:
         id->layout_fingerprint ^= UINT64_C(0x100);
+        break;
+    case TEST_MISMATCH_EXECUTION_FEATURE:
+        id->execution_flags ^= DS4_TP_EXEC_CUDA_EP_SESSION_BATCH;
         break;
     case TEST_MISMATCH_WORLD:
         opt->world_size = 4u;
@@ -628,8 +647,9 @@ static int run_mismatch_case(test_mismatch_kind kind,
     return ok;
 }
 
-/* The actual v10 wire layout. The v11 reader consumes magic/version first so
- * it can reject this shorter hello without waiting for v11-only fields. */
+/* A deliberately shorter legacy wire layout. The current reader consumes
+ * magic/version first, so it rejects this hello without waiting for fields
+ * introduced by later protocol revisions. */
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -974,17 +994,21 @@ int main(void) {
     if (!run_partition_cases() ||
         !run_memory_plan_cases() ||
         !run_world_option_cases() ||
-        !run_success_case(2, true) ||
-        !run_success_case(2, false) ||
-        !run_success_case(4, true) ||
-        !run_success_case(4, false) ||
-        !run_success_case(8, true) ||
+        !run_success_case(2, true,
+                          DS4_TP_EXEC_CUDA_EP_SESSION_BATCH) ||
+        !run_success_case(2, false, 0u) ||
+        !run_success_case(4, true, 0u) ||
+        !run_success_case(4, false, 0u) ||
+        !run_success_case(8, true, 0u) ||
         !run_mismatch_case(TEST_MISMATCH_CONTEXT, "context",
                            "context capacity mismatch") ||
         !run_mismatch_case(TEST_MISMATCH_QUANT_PROFILE, "quant profile",
                            "quant profile mismatch") ||
         !run_mismatch_case(TEST_MISMATCH_LAYOUT, "layout fingerprint",
                            "layout fingerprint mismatch") ||
+        !run_mismatch_case(TEST_MISMATCH_EXECUTION_FEATURE,
+                           "execution feature",
+                           "execution feature mismatch") ||
         !run_mismatch_case(TEST_MISMATCH_WORLD, "world", "invalid peer topology") ||
         !run_mismatch_case(TEST_MISMATCH_MODE, "parallel mode",
                            "parallel mode mismatch") ||
