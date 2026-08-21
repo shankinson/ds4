@@ -682,7 +682,31 @@ int ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(
         uint64_t              out_dim,
         const ds4_gpu_tensor *x,
         uint32_t              n_rows);
+/* Multi-row output matching the actual one-row dense-Q8 dispatch, including
+ * its aligned artifact when available. */
+int ds4_gpu_matmul_q8_0_decode_rows_reference_exact_tensor(
+        ds4_gpu_tensor       *out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight_offset,
+        uint64_t              in_dim,
+        uint64_t              out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t              n_rows);
 int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
+        ds4_gpu_tensor       *out0,
+        ds4_gpu_tensor       *out1,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight0_offset,
+        uint64_t              weight1_offset,
+        uint64_t              in_dim,
+        uint64_t              out0_dim,
+        uint64_t              out1_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t              n_rows);
+/* Multi-row raw paired-Q8 output matching the one-row paired kernel. */
+int ds4_gpu_matmul_q8_0_pair_decode_rows_reference_exact_tensor(
         ds4_gpu_tensor       *out0,
         ds4_gpu_tensor       *out1,
         const void           *model_map,
@@ -838,12 +862,25 @@ int ds4_gpu_matmul_f16_rms_fold_tensor(
         uint64_t                n_tok,
         float                   norm_eps);
 
-/* Exact multi-row form of the DeepSeek 4096x256 F16 router projection. */
+/* Preserve the actual one-row router dispatch for models whose batched
+ * cuBLAS reduction is not bit-identical. */
+int ds4_gpu_matmul_f16_router_rows_reference_exact_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_rows);
+/* Exact multi-row form of a supported DeepSeek F16 router projection. */
 int ds4_gpu_matmul_f16_router_rows_exact_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
         uint64_t                model_size,
         uint64_t                weight_offset,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
         const ds4_gpu_tensor *x,
         uint32_t                n_rows);
 

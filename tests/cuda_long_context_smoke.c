@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 static double monotonic_seconds(void) {
@@ -340,13 +341,136 @@ static int check_decode_attention_overflow_path(void) {
     return rc;
 }
 
+static int check_pro_router_rows_exact(uint16_t **registered_model_out) {
+    const uint32_t in_dim = 7168u;
+    const uint32_t out_dim = 384u;
+    const uint32_t rows = 5u;
+    const uint64_t weight_count = (uint64_t)in_dim * out_dim;
+    const uint64_t input_count = (uint64_t)rows * in_dim;
+    const uint64_t output_count = (uint64_t)rows * out_dim;
+    const uint64_t weight_bytes = weight_count * sizeof(uint16_t);
+
+    uint16_t *weights = (uint16_t *)malloc((size_t)weight_bytes);
+    float *input_host = (float *)malloc((size_t)input_count * sizeof(float));
+    float *batch_host = (float *)malloc((size_t)output_count * sizeof(float));
+    float *scalar_host = (float *)malloc((size_t)out_dim * sizeof(float));
+    if (!weights || !input_host || !batch_host || !scalar_host) {
+        free(scalar_host);
+        free(batch_host);
+        free(input_host);
+        free(weights);
+        return 1;
+    }
+
+    /* Every product and partial sum is exactly representable in F32, so a
+     * byte comparison isolates row ordering or geometry bugs rather than
+     * harmless floating-point reassociation. */
+    static const uint16_t half_values[] = {
+        0xbc00u, /* -1.0 */
+        0xb800u, /* -0.5 */
+        0x0000u, /*  0.0 */
+        0x3800u, /*  0.5 */
+        0x3c00u, /*  1.0 */
+    };
+    for (uint32_t out = 0; out < out_dim; out++) {
+        for (uint32_t in = 0; in < in_dim; in++) {
+            weights[(uint64_t)out * in_dim + in] =
+                half_values[(in + 3u * out) %
+                            (sizeof(half_values) / sizeof(half_values[0]))];
+        }
+    }
+    for (uint32_t row = 0; row < rows; row++) {
+        for (uint32_t in = 0; in < in_dim; in++) {
+            input_host[(uint64_t)row * in_dim + in] =
+                (float)((int)((in + 2u * row) % 9u) - 4) * 0.25f;
+        }
+    }
+
+    ds4_gpu_tensor *input = ds4_gpu_tensor_alloc(input_count * sizeof(float));
+    ds4_gpu_tensor *batch = ds4_gpu_tensor_alloc(output_count * sizeof(float));
+    ds4_gpu_tensor *scalar_input =
+        ds4_gpu_tensor_alloc((uint64_t)in_dim * sizeof(float));
+    ds4_gpu_tensor *scalar_output =
+        ds4_gpu_tensor_alloc((uint64_t)out_dim * sizeof(float));
+    int rc = 1;
+    if (!input || !batch || !scalar_input || !scalar_output ||
+        !ds4_gpu_set_model_map(weights, weight_bytes)) {
+        goto cleanup;
+    }
+    /* ds4_gpu_cleanup() must unregister the synthetic model before free(). */
+    *registered_model_out = weights;
+    weights = NULL;
+    if (!ds4_gpu_tensor_write(input, 0, input_host,
+                              input_count * sizeof(float)) ||
+        !ds4_gpu_matmul_f16_router_rows_exact_tensor(
+            batch, *registered_model_out, weight_bytes, 0u,
+            in_dim, out_dim, input, rows) ||
+        !ds4_gpu_synchronize() ||
+        !ds4_gpu_tensor_read(batch, 0, batch_host,
+                             output_count * sizeof(float))) {
+        goto cleanup;
+    }
+
+    rc = 0;
+    for (uint32_t row = 0; row < rows; row++) {
+        if (!ds4_gpu_tensor_write(
+                scalar_input, 0, input_host + (uint64_t)row * in_dim,
+                (uint64_t)in_dim * sizeof(float)) ||
+            !ds4_gpu_matmul_f16_router_rows_exact_tensor(
+                scalar_output, *registered_model_out, weight_bytes, 0u,
+                in_dim, out_dim, scalar_input, 1u) ||
+            !ds4_gpu_synchronize() ||
+            !ds4_gpu_tensor_read(scalar_output, 0, scalar_host,
+                                 (uint64_t)out_dim * sizeof(float))) {
+            rc = 1;
+            break;
+        }
+        const float *batch_row = batch_host + (uint64_t)row * out_dim;
+        if (memcmp(batch_row, scalar_host,
+                   (size_t)out_dim * sizeof(float)) != 0) {
+            for (uint32_t out = 0; out < out_dim; out++) {
+                if (memcmp(&batch_row[out], &scalar_host[out],
+                           sizeof(float)) != 0) {
+                    fprintf(stderr,
+                            "Pro exact router mismatch row=%u out=%u "
+                            "batch=%a scalar=%a\n",
+                            row, out, (double)batch_row[out],
+                            (double)scalar_host[out]);
+                    break;
+                }
+            }
+            rc = 1;
+            break;
+        }
+    }
+    if (rc == 0) {
+        fprintf(stderr,
+                "cuda-regression: Pro exact router rows=%u geometry=%ux%u OK\n",
+                rows, in_dim, out_dim);
+    }
+
+cleanup:
+    ds4_gpu_tensor_free(scalar_output);
+    ds4_gpu_tensor_free(scalar_input);
+    ds4_gpu_tensor_free(batch);
+    ds4_gpu_tensor_free(input);
+    free(scalar_host);
+    free(batch_host);
+    free(input_host);
+    free(weights);
+    return rc;
+}
+
 int main(void) {
     if (!ds4_gpu_init()) return 1;
+    uint16_t *registered_model = NULL;
     int rc = check_large_topk();
     if (check_pro_topk() != 0) rc = 1;
     if (check_pro_indexed_attention() != 0) rc = 1;
     if (check_decode_attention_overflow_path() != 0) rc = 1;
+    if (check_pro_router_rows_exact(&registered_model) != 0) rc = 1;
     ds4_gpu_cleanup();
+    free(registered_model);
     if (rc == 0) puts("cuda long-context regression: OK");
     return rc;
 }

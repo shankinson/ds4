@@ -27,7 +27,7 @@
 typedef struct ds4_tp ds4_tp;
 
 #define DS4_TP_MAX_WORLD 8u
-#define DS4_TP_PROTOCOL_VERSION 11u
+#define DS4_TP_PROTOCOL_VERSION 12u
 
 enum {
     DS4_TP_GATE_ATTN = 0,
@@ -35,6 +35,12 @@ enum {
     DS4_TP_GATES_PER_LAYER = 2,
     /* Max rows in a verify-block batch gate (speculative blocks are <=5). */
     DS4_TP_BATCH_MAX_ROWS = 8,
+};
+
+enum {
+    /* Changes the collective cadence of EVAL_BATCH and therefore must agree
+     * before any rank starts serving mirrored sessions. */
+    DS4_TP_EXEC_CUDA_EP_SESSION_BATCH = 1u << 0,
 };
 
 /* Engine identity exchanged in the hello so a mismatched pair aborts before
@@ -58,6 +64,7 @@ typedef struct {
     uint32_t gate_slot_start;
     uint32_t gate_slot_step;
     uint32_t gates_per_token;
+    uint32_t execution_flags;
 } ds4_tp_identity;
 
 bool ds4_tp_enabled(const ds4_tp_options *opt);

@@ -11096,6 +11096,13 @@ static void timespec_add_us(struct timespec *ts, long us) {
     ts->tv_nsec %= 1000000000L;
 }
 
+static bool server_decode_coalesce_observe_progress(int pending,
+                                                     int *observed) {
+    if (!observed || pending <= *observed) return false;
+    *observed = pending;
+    return true;
+}
+
 static void *decode_worker_main(void *arg) {
     server *s = arg;
     ds4_decode_item *items = xmalloc((size_t)s->slot_count * sizeof(*items));
@@ -11115,17 +11122,23 @@ static void *decode_worker_main(void *arg) {
             clock_gettime(CLOCK_REALTIME, &deadline);
             timespec_add_us(&deadline, coalesce_us);
             int observed = s->decode_pending;
-            /* Honor the coalescing window even when all generations that have
-             * already cleared prefill are pending.  Otherwise the first slot
-             * to reach decode observes active_generations == decode_pending
-             * and immediately closes the batch, preventing slightly staggered
-             * resident slots from ever joining it. */
+            /* Treat the configured interval as a quiet period.  Sampling and
+             * client threads wake independently after a batch, so an absolute
+             * deadline measured from the first row systematically split wider
+             * resident batches even when every next row arrived less than
+             * 2 ms after the previous one.  Refreshing only when the pending
+             * count grows leaves batch-1 latency unchanged and bounds the
+             * extension by the finite resident-slot count. */
             while (!s->model_stopping && s->decode_pending < s->slot_count) {
                 int rc = pthread_cond_timedwait(&s->model_cv, &s->model_mu,
                                                 &deadline);
-                if (rc == ETIMEDOUT) break;
-                if (s->decode_pending == observed && rc != 0) break;
-                observed = s->decode_pending;
+                if (server_decode_coalesce_observe_progress(s->decode_pending,
+                                                            &observed)) {
+                    clock_gettime(CLOCK_REALTIME, &deadline);
+                    timespec_add_us(&deadline, coalesce_us);
+                    continue;
+                }
+                if (rc != 0) break;
             }
         }
 
@@ -18398,10 +18411,22 @@ static void test_decode_coalesce_window_option(void) {
     free(saved);
 }
 
+static void test_decode_coalesce_observes_only_growth(void) {
+    int observed = 1;
+    TEST_ASSERT(!server_decode_coalesce_observe_progress(1, &observed));
+    TEST_ASSERT(observed == 1);
+    TEST_ASSERT(server_decode_coalesce_observe_progress(2, &observed));
+    TEST_ASSERT(observed == 2);
+    TEST_ASSERT(!server_decode_coalesce_observe_progress(1, &observed));
+    TEST_ASSERT(observed == 2);
+    TEST_ASSERT(!server_decode_coalesce_observe_progress(3, NULL));
+}
+
 static void ds4_server_unit_tests_run(void) {
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
     test_decode_coalesce_window_option();
+    test_decode_coalesce_observes_only_growth();
     test_batched_live_continuation_slot_binding();
     test_request_defaults_use_min_p_filtering();
     test_reasoning_effort_mapping();

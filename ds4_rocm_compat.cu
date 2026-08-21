@@ -235,9 +235,10 @@ extern "C" int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
 
 extern "C" int ds4_gpu_matmul_f16_router_rows_exact_tensor(
         ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
-        uint64_t weight_offset, const ds4_gpu_tensor *x, uint32_t n_rows) {
+        uint64_t weight_offset, uint32_t in_dim, uint32_t out_dim,
+        const ds4_gpu_tensor *x, uint32_t n_rows) {
     return ds4_gpu_matmul_f16_tensor(out, model_map, model_size, weight_offset,
-                                     4096u, 256u, x, n_rows);
+                                     in_dim, out_dim, x, n_rows);
 }
 
 extern "C" int ds4_gpu_dsv4_qkv_rms_norm_rows_kv_rope_tensor(

@@ -271,6 +271,9 @@ bool ds4_memory_plan_evaluate(ds4_memory_plan *plan);
 bool ds4_engine_memory_plan(ds4_engine *e, ds4_memory_plan *plan);
 int ds4_engine_tp_vocab_split(ds4_engine *e);
 bool ds4_engine_network_parallel(ds4_engine *e);
+/* True when the loaded engine can safely use Delivery 2 CUDA EP grouped
+ * session decode. Transport setup uses this in its hello feature mask. */
+bool ds4_engine_cuda_ep_session_batch_capable(const ds4_engine *e);
 /* Failure-only teardown: abort an active collective and poison the transport
  * so no rank accepts another inference command. */
 void ds4_engine_tp_abort(ds4_engine *e);
@@ -417,6 +420,7 @@ int ds4_test_sample_logits(const float *logits, uint32_t n_vocab,
 int ds4_test_argmax_excluding_logits(const float *logits, uint32_t n_vocab,
                                      int excluded_id);
 uint64_t ds4_test_mixed_native_count(void);
+uint64_t ds4_test_ep_session_batch_count(void);
 #endif
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k);
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out);

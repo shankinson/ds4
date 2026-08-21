@@ -240,12 +240,40 @@ int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
             weight0_offset, weight1_offset,
             in_dim, out0_dim, out1_dim, x, n_rows);
 }
-int ds4_gpu_matmul_f16_router_rows_exact_tensor(
+int ds4_gpu_matmul_q8_0_decode_rows_reference_exact_tensor(
         ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
-        uint64_t weight_offset, const ds4_gpu_tensor *x, uint32_t n_rows) {
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint32_t n_rows) {
+    return ds4_gpu_matmul_q8_0_tensor(
+            out, model_map, model_size, weight_offset,
+            in_dim, out_dim, x, n_rows);
+}
+int ds4_gpu_matmul_q8_0_pair_decode_rows_reference_exact_tensor(
+        ds4_gpu_tensor *out0, ds4_gpu_tensor *out1,
+        const void *model_map, uint64_t model_size,
+        uint64_t weight0_offset, uint64_t weight1_offset,
+        uint64_t in_dim, uint64_t out0_dim, uint64_t out1_dim,
+        const ds4_gpu_tensor *x, uint32_t n_rows) {
+    return ds4_gpu_matmul_q8_0_pair_tensor(
+            out0, out1, model_map, model_size,
+            weight0_offset, weight1_offset,
+            in_dim, out0_dim, out1_dim, x, n_rows);
+}
+int ds4_gpu_matmul_f16_router_rows_reference_exact_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint32_t in_dim, uint32_t out_dim,
+        const ds4_gpu_tensor *x, uint32_t n_rows) {
     return ds4_gpu_matmul_f16_tensor(
             out, model_map, model_size, weight_offset,
-            4096u, 256u, x, n_rows);
+            in_dim, out_dim, x, n_rows);
+}
+int ds4_gpu_matmul_f16_router_rows_exact_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint32_t in_dim, uint32_t out_dim,
+        const ds4_gpu_tensor *x, uint32_t n_rows) {
+    return ds4_gpu_matmul_f16_tensor(
+            out, model_map, model_size, weight_offset,
+            in_dim, out_dim, x, n_rows);
 }
 int ds4_gpu_q8_cache_suppressed(void) { return 0; }
 void ds4_gpu_set_q8_cache_suppressed(int suppressed) { (void)suppressed; }
@@ -24197,6 +24225,10 @@ static bool metal_graph_encode_decode_layer_phase(
     if (ok) {
         metal_graph_debug_dump_tensor("hc_attn_post", metal_graph_after_attn_hc(g), hc_dim, il, pos);
     }
+    /* Split-phase session batching owns the FFN preparation and expert work.
+     * Stop after the session-private attention/KV update so the caller can
+     * gather post-attention HC rows into its shared batch workspace. */
+    if (phase == METAL_DECODE_LAYER_TO_FFN) return ok;
     bool ffn_hc_producer_pre_norm_fused = false;
     if (ok && !tp_ablate_hcpre) {
         const bool fuse_norm_mix =
@@ -30693,6 +30725,27 @@ static bool metal_graph_encode_mixed_routed_rows(
         uint32_t il,
         uint32_t prefill_rows);
 
+static bool metal_graph_encode_shared_rows_exact(
+        ds4_gpu_tensor *shared_gate,
+        ds4_gpu_tensor *shared_up,
+        ds4_gpu_tensor *shared_mid,
+        ds4_gpu_tensor *shared_out,
+        ds4_gpu_tensor *norm,
+        const ds4_model *model,
+        const ds4_layer_weights *layer,
+        uint32_t rows);
+
+typedef struct {
+    bool enabled;
+    uint64_t active_local_pairs;
+    uint64_t routed_pairs;
+    uint64_t collective_bytes;
+    uint32_t empty_local_layers;
+    double kernel_ms;
+    double collective_ms;
+    double total_ms;
+} ds4_ep_session_batch_telemetry;
+
 static bool deepseek_graph_collective_ffn_batch(
         ds4_gpu_graph          *g,
         const ds4_model        *model,
@@ -30702,7 +30755,9 @@ static bool deepseek_graph_collective_ffn_batch(
         uint32_t                n_tokens,
         ds4_gpu_tensor         *next_hc,
         ds4_gpu_tensor         *hc_split,
-        bool                    keep_ffn_out) {
+        bool                    keep_ffn_out,
+        bool                    exact_decode_rows,
+        ds4_ep_session_batch_telemetry *telemetry) {
     if (!deepseek_graph_collective(g) || !model || !layer ||
         !next_hc || !hc_split || n_tokens == 0u) {
         return false;
@@ -30726,13 +30781,23 @@ static bool deepseek_graph_collective_ffn_batch(
     const char *stage = "geometry";
     const bool split_shared = deepseek_graph_tp_component(
             g, "DS4_DEEPSEEK_TP_REPLICATE_SHARED");
+    double kernel_t0 = telemetry && telemetry->enabled ? now_sec() : 0.0;
     bool ok = deepseek_graph_expert_range(g, DS4_N_EXPERT,
                                           &expert_base, &expert_count) &&
               shared_dim != 0u && (shared_dim % 32u) == 0u &&
               layer->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 &&
               layer->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
               layer->ffn_down_shexp->type == DS4_TENSOR_Q8_0;
-    if (ok) {
+    if (ok && exact_decode_rows) {
+        stage = "shared-exact-rows";
+        ok = metal_graph_encode_shared_rows_exact(
+                metal_graph_batch_shared_gate(g),
+                metal_graph_batch_shared_up(g),
+                metal_graph_batch_shared_mid(g),
+                metal_graph_batch_shared_out(g),
+                metal_graph_batch_ffn_norm(g),
+                model, layer, n_tokens);
+    } else if (ok) {
         stage = "shared-gate-up";
         /* The complete batch shared expert is deliberately replicated.  Its
          * optimized kernels are shape-sensitive; decode uses the stable lane
@@ -30751,7 +30816,7 @@ static bool deepseek_graph_collective_ffn_batch(
                 n_tokens,
                 DS4_SWIGLU_CLAMP_EXP) != 0;
     }
-    if (ok) {
+    if (ok && !exact_decode_rows) {
         stage = "shared-down";
         /* Keep the complete shared expert replicated during prefill.  The
          * CUDA batch matmul selects tiles using the output shape, so a row
@@ -30803,11 +30868,28 @@ static bool deepseek_graph_collective_ffn_batch(
                 &g->batch_routed_mid_is_f16,
                 true) != 0;
     }
+    if (ok && telemetry && telemetry->enabled) {
+        ok = ds4_gpu_synchronize() != 0;
+        telemetry->kernel_ms += (now_sec() - kernel_t0) * 1000.0;
+    }
+    const double collective_t0 =
+        telemetry && telemetry->enabled ? now_sec() : 0.0;
     if (ok) {
         stage = "routed-allreduce";
         ok = deepseek_graph_allreduce(
                 metal_graph_batch_routed_down(g),
                 (uint64_t)n_tokens * DS4_N_EXPERT_USED * DS4_N_EMBD);
+    }
+    if (ok && telemetry) {
+        telemetry->collective_bytes +=
+            (uint64_t)n_tokens * DS4_N_EXPERT_USED * DS4_N_EMBD *
+            sizeof(float);
+    }
+    if (ok && telemetry && telemetry->enabled) {
+        ok = ds4_gpu_synchronize() != 0;
+        telemetry->collective_ms +=
+            (now_sec() - collective_t0) * 1000.0;
+        kernel_t0 = now_sec();
     }
     if (ok) {
         stage = "routed-slot-sum";
@@ -30858,6 +30940,10 @@ static bool deepseek_graph_collective_ffn_batch(
                 hc_split,
                 DS4_N_EMBD,
                 DS4_N_HC) != 0;
+    }
+    if (ok && telemetry && telemetry->enabled) {
+        ok = ds4_gpu_synchronize() != 0;
+        telemetry->kernel_ms += (now_sec() - kernel_t0) * 1000.0;
     }
     if (!ok) {
         fprintf(stderr,
@@ -31051,7 +31137,8 @@ static bool metal_graph_encode_layer_ffn_batch(
         if (ok) {
             ok = deepseek_graph_collective_ffn_batch(
                     g, model, layer, il, pos0, n_tokens,
-                    next_hc_view, hc_split_view, keep_collective_ffn);
+                    next_hc_view, hc_split_view, keep_collective_ffn,
+                    false, NULL);
         }
         DS4_METAL_PROFILE_FFN_STAGE("collective_ffn");
         if (ok) {
@@ -37908,6 +37995,8 @@ struct ds4_engine {
     bool metal_ready;
     bool mtp_ready;
     bool share_session_prefill_workspace;
+    bool cuda_ep_session_batch_requested;
+    bool cuda_ep_session_batch_enabled;
 #ifndef DS4_NO_GPU
     bool shared_prefill_workspace_ready;
     ds4_gpu_graph shared_prefill_workspace;
@@ -39734,6 +39823,8 @@ static int sample_top_p_min_p(
 }
 
 #ifdef DS4_TEST_HOOKS
+static uint64_t ds4_test_ep_session_batch_evals = 0;
+
 int ds4_test_sample_logits(const float *logits, uint32_t n_vocab,
                            float temperature, int top_k,
                            float top_p, float min_p, uint64_t *rng,
@@ -40885,12 +40976,21 @@ static bool deepseek_tp_validate_ownership_kernels(
     }
     for (uint32_t il = 0; il < (uint32_t)DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &weights->layer[il];
-        if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps ||
-            l->ffn_gate_exps->type != DS4_TENSOR_IQ2_XXS ||
-            l->ffn_up_exps->type != DS4_TENSOR_IQ2_XXS ||
-            l->ffn_down_exps->type != DS4_TENSOR_Q2_K) {
+        const bool iq2_q2 =
+            l->ffn_gate_exps && l->ffn_up_exps && l->ffn_down_exps &&
+            l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+            l->ffn_up_exps->type == DS4_TENSOR_IQ2_XXS &&
+            l->ffn_down_exps->type == DS4_TENSOR_Q2_K;
+        const bool q4 =
+            l->ffn_gate_exps && l->ffn_up_exps && l->ffn_down_exps &&
+            l->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
+            l->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+            l->ffn_down_exps->type == DS4_TENSOR_Q4_K;
+        if (!iq2_q2 && !q4) {
             if (bad_layer) *bad_layer = il;
-            if (bad_tensor) *bad_tensor = "IQ2_XXS gate/up plus Q2_K down";
+            if (bad_tensor) {
+                *bad_tensor = "IQ2_XXS/Q2_K or all-Q4 routed experts";
+            }
             return false;
         }
     }
@@ -60566,6 +60666,43 @@ static int ds4_engine_tp_collective_bootstrap(void *ud, void *data,
 }
 #endif
 
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+static bool metal_graph_cuda_ep_session_batch_layer_supported(
+        const ds4_layer_weights *layer);
+#endif
+
+bool ds4_engine_cuda_ep_session_batch_capable(const ds4_engine *e) {
+#if defined(DS4_NO_GPU) || defined(__APPLE__) || defined(DS4_ROCM_BUILD)
+    (void)e;
+    return false;
+#else
+    if (!e || e->backend != DS4_BACKEND_CUDA ||
+        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4 ||
+        (DS4_MODEL_VARIANT != DS4_VARIANT_FLASH &&
+         DS4_MODEL_VARIANT != DS4_VARIANT_PRO) ||
+        e->support_kind != DS4_SUPPORT_NONE || e->multi_tier || e->quality ||
+        e->ssd_streaming || e->power_percent != 100 ||
+        e->directional_steering_attn_scale != 0.0f ||
+        e->directional_steering_ffn_scale != 0.0f ||
+        DS4_N_EXPERT_USED != 6u ||
+        metal_graph_use_reference_hc_decode() ||
+        metal_graph_use_reference_hc_norm_decode() ||
+        metal_graph_use_reference_shared_down_hc() ||
+        getenv("DS4_METAL_GRAPH_DUMP_PREFIX") != NULL ||
+        getenv("DS4_METAL_LAYER_STAGE_PROFILE") != NULL ||
+        getenv("DS4_METAL_DECODE_STAGE_PROFILE") != NULL) {
+        return false;
+    }
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (!metal_graph_cuda_ep_session_batch_layer_supported(
+                    &e->weights.layer[il])) {
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
 int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errlen) {
 #if defined(DS4_NO_GPU)
     (void)e; (void)tp;
@@ -60698,6 +60835,27 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
     e->tp.tensor_parallel = !ds4_tp_is_expert_only(tp);
     e->tp.eval_seq = 0;
     e->tp.active = true;
+    const char *ep_batch = getenv("DS4_CUDA_EP_SESSION_BATCH");
+    e->cuda_ep_session_batch_requested =
+        !e->tp.tensor_parallel && ep_batch && ep_batch[0] &&
+        strcmp(ep_batch, "0") != 0;
+    e->cuda_ep_session_batch_enabled =
+        e->cuda_ep_session_batch_requested &&
+        ds4_engine_cuda_ep_session_batch_capable(e);
+    const bool auto_share_ep_workspace =
+        !e->tp.tensor_parallel &&
+        ds4_engine_cuda_ep_session_batch_capable(e) &&
+        !e->share_session_prefill_workspace;
+    if (auto_share_ep_workspace) {
+        /* Plain `ds4` workers do not parse ds4-server's --batched-session
+         * option. Enable the same engine-owned workspace before the first
+         * mirrored SESSION_CREATE in both Delivery-1 serialized mode and the
+         * Delivery-2 grouped mode. Serialized rows already use one workspace
+         * at a time; without this, feature-off workers allocate a complete
+         * prefill workspace per mirrored session and can late-OOM after the
+         * coordinator's shared-workspace memory plan has admitted them. */
+        e->share_session_prefill_workspace = true;
+    }
     uint64_t planned_bytes = e->startup_planned_bytes;
     if (planned_bytes == 0u) {
         planned_bytes = ds4_add_sat_u64(
@@ -60713,6 +60871,17 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
             ds4_quant_profile_name(e->quant_profile),
             (unsigned long long)e->layout_fingerprint,
             ds4_bytes_to_gib(planned_bytes));
+    if (auto_share_ep_workspace) {
+        ds4_log(stderr, DS4_LOG_OK,
+                "CUDA EP shared-session workspace enabled for mirrored "
+                "worker sessions\n");
+    } else if (e->cuda_ep_session_batch_requested &&
+               !e->cuda_ep_session_batch_enabled) {
+        ds4_log(stderr, DS4_LOG_WARNING,
+                "CUDA EP grouped-session decode was requested but is not "
+                "supported by this model or graph mode; using ordered "
+                "session evaluation\n");
+    }
     return 1;
 #endif
 }
@@ -60724,6 +60893,8 @@ bool ds4_engine_is_glm_dsa(ds4_engine *e) {
 
 void ds4_engine_tp_unbind(ds4_engine *e) {
     if (!e) return;
+    e->cuda_ep_session_batch_requested = false;
+    e->cuda_ep_session_batch_enabled = false;
 #if !defined(DS4_NO_GPU) && defined(__APPLE__)
     if (e->tp.active) ds4_gpu_tp_shutdown();
     if (e->tp.active || e->tp.slab || e->tp.zero_vec || e->tp.out_views ||
@@ -66867,7 +67038,7 @@ static bool metal_graph_session_batch_ffn_pre_supported(
         ds4_decode_item *items,
         int count,
         const ds4_weights *weights) {
-    if (!items || count < 3 || !weights) return false;
+    if (!items || count < 2 || !weights) return false;
 
     ds4_gpu_graph *first = &items[0].session->graph;
     if ((uint32_t)count > first->prefill_cap ||
@@ -66881,12 +67052,14 @@ static bool metal_graph_session_batch_ffn_pre_supported(
         if (!layer->hc_ffn_fn || !layer->ffn_gate_inp ||
             layer->hc_ffn_fn->type != DS4_TENSOR_F16 ||
             layer->ffn_gate_inp->type != DS4_TENSOR_F16 ||
-            layer->ffn_gate_inp->dim[0] != 4096u ||
-            layer->ffn_gate_inp->dim[1] != 256u) {
+            layer->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
+            layer->ffn_gate_inp->dim[1] != DS4_N_EXPERT) {
             return false;
         }
-        const int home = first->placement[il + 1u];
-        if (!first->batch_after_attn_hc_by_tier[home] ||
+        const int home = first->placement ?
+            first->placement[il + 1u] : first->active_tier;
+        if (home < 0 || home >= DS4_MAX_GPUS ||
+            !first->batch_after_attn_hc_by_tier[home] ||
             !first->batch_flat_hc_by_tier[home] ||
             !first->batch_hc_mix_by_tier[home] ||
             !first->batch_hc_split_by_tier[home] ||
@@ -66900,7 +67073,13 @@ static bool metal_graph_session_batch_ffn_pre_supported(
         }
         for (int i = 1; i < count; i++) {
             ds4_gpu_graph *g = &items[i].session->graph;
-            if (!g->placement || g->placement[il + 1u] != home) return false;
+            if (first->placement) {
+                if (!g->placement || g->placement[il + 1u] != home) {
+                    return false;
+                }
+            } else if (g->placement || g->active_tier != home) {
+                return false;
+            }
         }
     }
     return true;
@@ -67030,11 +67209,28 @@ static bool metal_graph_encode_ffn_pre_session_batch(
                 DS4_HC_EPS,
                 DS4_RMS_EPS) != 0;
     }
+    const bool q4_exact_rows =
+        layer->ffn_gate_exps && layer->ffn_up_exps &&
+        layer->ffn_down_exps &&
+        layer->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
+        layer->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+        layer->ffn_down_exps->type == DS4_TENSOR_Q4_K;
     if (ok) {
-        ok = ds4_gpu_matmul_f16_router_rows_exact_tensor(
+        /* The all-Q4 reference reaches the one-row cuBLAS router path;
+         * strided-batch cuBLAS uses a different reduction for these inputs. */
+        ok = (q4_exact_rows
+            ? ds4_gpu_matmul_f16_router_rows_reference_exact_tensor(
                 &router_logits, model->map, model->size,
-                layer->ffn_gate_inp->abs_offset, &ffn_norm,
-                (uint32_t)count) != 0;
+                layer->ffn_gate_inp->abs_offset,
+                (uint32_t)layer->ffn_gate_inp->dim[0],
+                (uint32_t)layer->ffn_gate_inp->dim[1], &ffn_norm,
+                (uint32_t)count)
+            : ds4_gpu_matmul_f16_router_rows_exact_tensor(
+                &router_logits, model->map, model->size,
+                layer->ffn_gate_inp->abs_offset,
+                (uint32_t)layer->ffn_gate_inp->dim[0],
+                (uint32_t)layer->ffn_gate_inp->dim[1], &ffn_norm,
+                (uint32_t)count)) != 0;
     }
     if (ok) {
         ok = ds4_gpu_router_select_batch_tensor(
@@ -67554,7 +67750,16 @@ static bool metal_graph_encode_shared_rows_exact(
         return false;
     }
     const uint64_t shared_dim = layer->ffn_gate_shexp->dim[1];
-    bool ok = ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
+    const bool q4_exact_rows =
+        layer->ffn_gate_exps && layer->ffn_up_exps &&
+        layer->ffn_down_exps &&
+        layer->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
+        layer->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+        layer->ffn_down_exps->type == DS4_TENSOR_Q4_K;
+    /* Match the all-Q4 one-row dispatch: raw paired Q8 gate/up arithmetic,
+     * followed by the aligned-Q8 dense down path when its artifact exists. */
+    bool ok = (q4_exact_rows
+        ? ds4_gpu_matmul_q8_0_pair_decode_rows_reference_exact_tensor(
             shared_gate,
             shared_up,
             model->map,
@@ -67565,7 +67770,19 @@ static bool metal_graph_encode_shared_rows_exact(
             shared_dim,
             shared_dim,
             norm,
-            rows) != 0;
+            rows)
+        : ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
+            shared_gate,
+            shared_up,
+            model->map,
+            model->size,
+            layer->ffn_gate_shexp->abs_offset,
+            layer->ffn_up_shexp->abs_offset,
+            DS4_N_EMBD,
+            shared_dim,
+            shared_dim,
+            norm,
+            rows)) != 0;
     if (ok) {
         ok = ds4_gpu_swiglu_tensor(
                 shared_mid,
@@ -67576,7 +67793,8 @@ static bool metal_graph_encode_shared_rows_exact(
                 1.0f) != 0;
     }
     if (ok) {
-        ok = ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(
+        ok = (q4_exact_rows
+            ? ds4_gpu_matmul_q8_0_decode_rows_reference_exact_tensor(
                 shared_out,
                 model->map,
                 model->size,
@@ -67584,7 +67802,16 @@ static bool metal_graph_encode_shared_rows_exact(
                 shared_dim,
                 DS4_N_EMBD,
                 shared_mid,
-                rows) != 0;
+                rows)
+            : ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(
+                shared_out,
+                model->map,
+                model->size,
+                layer->ffn_down_shexp->abs_offset,
+                shared_dim,
+                DS4_N_EMBD,
+                shared_mid,
+                rows)) != 0;
     }
     return ok;
 }
@@ -68016,6 +68243,327 @@ static void metal_graph_align_mixed_workspace(
     }
 }
 
+/* Delivery 2: group independent DeepSeek decode sessions on a single CUDA
+ * EP rank. Attention and KV state remain session-private; only the
+ * cache-independent FFN half uses the engine-owned prefill workspace. */
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+static bool metal_graph_cuda_ep_session_batch_layer_supported(
+        const ds4_layer_weights *layer) {
+    if (!layer || !layer->hc_ffn_fn || !layer->hc_ffn_scale ||
+        !layer->hc_ffn_base || !layer->ffn_norm || !layer->ffn_gate_inp ||
+        !layer->ffn_gate_exps || !layer->ffn_up_exps ||
+        !layer->ffn_down_exps || !layer->ffn_gate_shexp ||
+        !layer->ffn_up_shexp || !layer->ffn_down_shexp ||
+        layer->hc_ffn_fn->type != DS4_TENSOR_F16 ||
+        layer->ffn_gate_inp->type != DS4_TENSOR_F16 ||
+        layer->ffn_gate_inp->dim[0] != DS4_N_EMBD ||
+        layer->ffn_gate_inp->dim[1] != DS4_N_EXPERT ||
+        layer->ffn_gate_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_up_shexp->type != DS4_TENSOR_Q8_0 ||
+        layer->ffn_down_shexp->type != DS4_TENSOR_Q8_0) {
+        return false;
+    }
+    const bool iq2_q2 =
+        layer->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+        layer->ffn_up_exps->type == DS4_TENSOR_IQ2_XXS &&
+        layer->ffn_down_exps->type == DS4_TENSOR_Q2_K;
+    const bool q4 =
+        layer->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
+        layer->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+        layer->ffn_down_exps->type == DS4_TENSOR_Q4_K;
+    return iq2_q2 || q4;
+}
+
+static bool metal_graph_cuda_ep_session_batch_workspace_ready(
+        const ds4_engine *e,
+        const ds4_gpu_graph *g) {
+    if (!e || !g || !e->share_session_prefill_workspace ||
+        !e->shared_prefill_workspace_ready || g->active_tier != 0 ||
+        g->emb_tier != 0) {
+        return false;
+    }
+    const ds4_gpu_graph *owner = &e->shared_prefill_workspace;
+    return metal_graph_prefill_tokens(g) == metal_graph_prefill_tokens(owner) &&
+           g->batch_after_attn_hc_by_tier[0] ==
+               owner->batch_after_attn_hc_by_tier[0] &&
+           g->batch_flat_hc_by_tier[0] == owner->batch_flat_hc_by_tier[0] &&
+           g->batch_hc_mix_by_tier[0] == owner->batch_hc_mix_by_tier[0] &&
+           g->batch_hc_split_by_tier[0] == owner->batch_hc_split_by_tier[0] &&
+           g->batch_ffn_cur_by_tier[0] == owner->batch_ffn_cur_by_tier[0] &&
+           g->batch_ffn_norm_by_tier[0] == owner->batch_ffn_norm_by_tier[0] &&
+           g->batch_router_logits_by_tier[0] ==
+               owner->batch_router_logits_by_tier[0] &&
+           g->batch_router_probs_by_tier[0] ==
+               owner->batch_router_probs_by_tier[0] &&
+           g->batch_router_selected_by_tier[0] ==
+               owner->batch_router_selected_by_tier[0] &&
+           g->batch_router_weights_by_tier[0] ==
+               owner->batch_router_weights_by_tier[0] &&
+           g->batch_routed_gate_by_tier[0] ==
+               owner->batch_routed_gate_by_tier[0] &&
+           g->batch_routed_up_by_tier[0] == owner->batch_routed_up_by_tier[0] &&
+           g->batch_routed_mid_by_tier[0] ==
+               owner->batch_routed_mid_by_tier[0] &&
+           g->batch_routed_down_by_tier[0] ==
+               owner->batch_routed_down_by_tier[0] &&
+           g->batch_routed_out_by_tier[0] ==
+               owner->batch_routed_out_by_tier[0] &&
+           g->batch_shared_gate_by_tier[0] ==
+               owner->batch_shared_gate_by_tier[0] &&
+           g->batch_shared_up_by_tier[0] == owner->batch_shared_up_by_tier[0] &&
+           g->batch_shared_mid_by_tier[0] ==
+               owner->batch_shared_mid_by_tier[0] &&
+           g->batch_shared_out_by_tier[0] ==
+               owner->batch_shared_out_by_tier[0] &&
+           g->batch_next_hc_by_tier[0] != NULL;
+}
+#endif
+
+static bool metal_graph_cuda_ep_session_batch_supported(
+        ds4_decode_item *items,
+        int count,
+        const ds4_engine *e) {
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
+    (void)items;
+    (void)count;
+    (void)e;
+    return false;
+#else
+    if (!items ||
+        count < 2 || !e || e->backend != DS4_BACKEND_CUDA ||
+        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4 ||
+        (DS4_MODEL_VARIANT != DS4_VARIANT_FLASH &&
+         DS4_MODEL_VARIANT != DS4_VARIANT_PRO) ||
+        !e->tp.active || e->tp.tensor_parallel ||
+        !e->cuda_ep_session_batch_enabled ||
+        !e->share_session_prefill_workspace) {
+        return false;
+    }
+
+    if (!items[0].session) return false;
+    const ds4_gpu_graph *first = &items[0].session->graph;
+    uint32_t expert_base = 0u;
+    uint32_t expert_count = 0u;
+    if (first->placement || first->ssd_streaming || first->quality ||
+        first->materialize_ffn_out ||
+        !deepseek_graph_collective(first) || first->tensor_parallel ||
+        (uint32_t)count > first->prefill_cap || first->raw_cap == 0u ||
+        !metal_graph_cuda_ep_session_batch_workspace_ready(e, first) ||
+        !deepseek_graph_expert_range(first, DS4_N_EXPERT,
+                                     &expert_base, &expert_count) ||
+        expert_count == 0u ||
+        !metal_graph_session_batch_ffn_pre_supported(
+                items, count, &e->weights)) {
+        return false;
+    }
+
+    for (int i = 0; i < count; i++) {
+        const ds4_session *s = items[i].session;
+        if (!s) return false;
+        const ds4_gpu_graph *g = &s->graph;
+        if (s->engine != e || ds4_session_is_glm(s) ||
+            !s->checkpoint_valid || s->distributed || g->placement ||
+            g->ssd_streaming || g->quality || g->materialize_ffn_out ||
+            g->raw_cap == 0u ||
+            g->tp_world != first->tp_world ||
+            g->tp_rank != first->tp_rank ||
+            g->tp_collective != first->tp_collective ||
+            g->tensor_parallel ||
+            metal_graph_directional_steering_attn_enabled(g) ||
+            metal_graph_directional_steering_ffn_enabled(g) ||
+            !metal_graph_cuda_ep_session_batch_workspace_ready(e, g)) {
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+static bool metal_graph_cuda_ep_session_batch_note_routes(
+        ds4_gpu_graph *g,
+        int count,
+        int32_t *selected_host,
+        ds4_ep_session_batch_telemetry *telemetry) {
+    if (!telemetry || !telemetry->enabled) return true;
+    if (!g || count <= 0 || !selected_host) return false;
+    const uint64_t pairs = (uint64_t)(uint32_t)count * DS4_N_EXPERT_USED;
+    if (pairs > SIZE_MAX / sizeof(*selected_host) ||
+        !ds4_gpu_tensor_read(metal_graph_batch_router_selected(g), 0,
+                             selected_host,
+                             pairs * sizeof(*selected_host))) {
+        return false;
+    }
+    uint32_t expert_base = 0u;
+    uint32_t expert_count = 0u;
+    if (!deepseek_graph_expert_range(g, DS4_N_EXPERT,
+                                     &expert_base, &expert_count)) {
+        return false;
+    }
+    uint64_t active = 0u;
+    for (uint64_t i = 0; i < pairs; i++) {
+        const int32_t expert = selected_host[i];
+        if (expert >= 0 && (uint32_t)expert >= expert_base &&
+            (uint32_t)expert - expert_base < expert_count) {
+            active++;
+        }
+    }
+    telemetry->active_local_pairs += active;
+    telemetry->routed_pairs += pairs;
+    if (active == 0u) telemetry->empty_local_layers++;
+    return true;
+}
+
+static bool metal_graph_encode_cuda_ep_session_batch(
+        ds4_decode_item *items,
+        int count,
+        const ds4_model *model,
+        const ds4_weights *weights,
+        ds4_ep_session_batch_telemetry *telemetry) {
+    if (!items || count < 2 || !model || !weights) return false;
+    ds4_gpu_graph *batch = &items[0].session->graph;
+    const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
+    const uint64_t mix_hc = 2ull * DS4_N_HC +
+                            (uint64_t)DS4_N_HC * DS4_N_HC;
+    const uint64_t hc_bytes =
+        (uint64_t)(uint32_t)count * hc_dim * sizeof(float);
+    const uint64_t split_bytes =
+        (uint64_t)(uint32_t)count * mix_hc * sizeof(float);
+    const uint64_t pairs =
+        (uint64_t)(uint32_t)count * DS4_N_EXPERT_USED;
+    int32_t *selected_host = telemetry && telemetry->enabled
+        ? malloc((size_t)pairs * sizeof(*selected_host)) : NULL;
+    if (telemetry && telemetry->enabled && !selected_host) return false;
+
+    int32_t *router_tokens = malloc((size_t)count * sizeof(*router_tokens));
+    if (!router_tokens) {
+        free(selected_host);
+        return false;
+    }
+    for (int i = 0; i < count; i++) router_tokens[i] = items[i].token;
+    bool ok = ds4_gpu_tensor_write(
+            metal_graph_prefill_tokens(batch), 0, router_tokens,
+            (uint64_t)(uint32_t)count * sizeof(*router_tokens)) != 0;
+    free(router_tokens);
+
+    const char *stage = "embed";
+    uint32_t failed_layer = UINT32_MAX;
+    double kernel_t0 = telemetry && telemetry->enabled ? now_sec() : 0.0;
+    for (int i = 0; ok && i < count; i++) {
+        ds4_gpu_graph *g = &items[i].session->graph;
+        metal_graph_dspark_capture_begin(g);
+        ok = ds4_gpu_embed_token_hc_tensor(
+                metal_graph_cur_hc(g), model->map, model->size,
+                weights->token_embd->abs_offset,
+                (uint32_t)weights->token_embd->dim[1],
+                (uint32_t)items[i].token, DS4_N_EMBD, DS4_N_HC) != 0;
+    }
+    if (ok && telemetry && telemetry->enabled) {
+        ok = ds4_gpu_synchronize() != 0;
+        telemetry->kernel_ms += (now_sec() - kernel_t0) * 1000.0;
+    }
+
+    for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *layer = &weights->layer[il];
+        failed_layer = il;
+        stage = "session-attention";
+        kernel_t0 = telemetry && telemetry->enabled ? now_sec() : 0.0;
+        for (int i = 0; ok && i < count; i++) {
+            ds4_session *s = items[i].session;
+            ds4_gpu_graph *g = &s->graph;
+            const uint32_t pos = (uint32_t)s->checkpoint.len;
+            const uint32_t raw_row = pos % g->raw_cap;
+            const uint32_t n_raw =
+                metal_graph_raw_span_for_batch(g, pos, 1u);
+            ok = metal_graph_encode_decode_layer_phase(
+                    g, model, layer, il, pos,
+                    g->layer_raw_cache[il], g->raw_cap,
+                    raw_row, n_raw, items[i].token,
+                    METAL_DECODE_LAYER_TO_FFN);
+        }
+
+        stage = "batch-ffn-pre";
+        if (ok) {
+            ok = metal_graph_encode_ffn_pre_session_batch(
+                    items, count, model, layer, 0u, true);
+        }
+        if (ok && telemetry && telemetry->enabled) {
+            ok = ds4_gpu_synchronize() != 0;
+            telemetry->kernel_ms += (now_sec() - kernel_t0) * 1000.0;
+        }
+        stage = "route-telemetry";
+        if (ok) {
+            ok = metal_graph_cuda_ep_session_batch_note_routes(
+                    batch, count, selected_host, telemetry);
+        }
+
+        ds4_gpu_tensor next_hc = {0};
+        ds4_gpu_tensor hc_split = {0};
+        stage = "batch-workspace-view";
+        if (ok) {
+            ok = metal_graph_borrow_tensor_view(
+                         &next_hc, metal_graph_batch_next_hc(batch),
+                         0u, hc_bytes) &&
+                 metal_graph_borrow_tensor_view(
+                         &hc_split, metal_graph_batch_hc_split(batch),
+                         0u, split_bytes);
+        }
+        stage = "collective-ffn";
+        if (ok) {
+            ok = deepseek_graph_collective_ffn_batch(
+                    batch, model, layer, il,
+                    (uint32_t)items[0].session->checkpoint.len,
+                    (uint32_t)count, &next_hc, &hc_split,
+                    false, true, telemetry);
+        }
+
+        stage = "scatter-next-hc";
+        kernel_t0 = telemetry && telemetry->enabled ? now_sec() : 0.0;
+        for (int i = 0; ok && i < count; i++) {
+            ds4_gpu_tensor next_row;
+            ok = metal_graph_borrow_tensor_view(
+                    &next_row, &next_hc,
+                    (uint64_t)(uint32_t)i * hc_dim * sizeof(float),
+                    hc_dim * sizeof(float));
+            if (ok) {
+                ok = ds4_gpu_tensor_copy_xdev_default(
+                        metal_graph_after_ffn_hc(&items[i].session->graph),
+                        &next_row, next_row.bytes) != 0;
+            }
+        }
+        for (int i = 0; ok && i < count; i++) {
+            ds4_gpu_graph *g = &items[i].session->graph;
+            ds4_gpu_tensor *tmp = metal_graph_cur_hc(g);
+            g->cur_hc_by_tier[g->active_tier] = metal_graph_after_ffn_hc(g);
+            g->after_ffn_hc_by_tier[g->active_tier] = tmp;
+            ok = metal_graph_dspark_capture_decode_layer(g, il);
+        }
+        if (ok && telemetry && telemetry->enabled) {
+            ok = ds4_gpu_synchronize() != 0;
+            telemetry->kernel_ms += (now_sec() - kernel_t0) * 1000.0;
+        }
+    }
+
+    stage = "output";
+    kernel_t0 = telemetry && telemetry->enabled ? now_sec() : 0.0;
+    for (int i = 0; ok && i < count; i++) {
+        ok = metal_graph_encode_output_head(
+                &items[i].session->graph, model, weights,
+                weights->output->dim[1]);
+    }
+    if (ok && telemetry && telemetry->enabled) {
+        ok = ds4_gpu_synchronize() != 0;
+        telemetry->kernel_ms += (now_sec() - kernel_t0) * 1000.0;
+    }
+    free(selected_host);
+    if (!ok) {
+        fprintf(stderr,
+                "ds4: CUDA EP native session batch failed rank %u/%u "
+                "stage=%s layer=%u rows=%d\n",
+                batch->tp_rank, batch->tp_world, stage, failed_layer, count);
+    }
+    return ok;
+}
+
 /* The Q4 model-backed oracle is exact through 512 prefill rows on the
  * layer-interleaved path. Larger waves currently change prefill logits and
  * must use the serialized public-API fallback. */
@@ -68390,18 +68938,21 @@ static int ds4_sessions_eval_batch_cuda(ds4_decode_item *items, int count,
     }
 
 #ifndef DS4_NO_GPU
-    /* Delivery-1 Pro network EP deliberately keeps the established scalar
-     * graph path.  Several resident Pro sessions share the engine-owned
-     * prefill workspace, and queuing independent graph encodes in one CUDA
-     * command epoch can let a later session overwrite transient state before
-     * the earlier session has consumed it.  The symptom is request-order
-     * dependent logits after the first decode token, even for identical
-     * greedy requests.  Mirroring one EVAL_BATCH is still required; execute
-     * its rows in the transmitted order with a synchronization boundary per
-     * session until Delivery 2 provides the dedicated single-tier Pro EP
-     * grouped path and private batch workspace. */
-    if (e->tp.active && !e->tp.tensor_parallel &&
-        e->quant_profile == DS4_QUANT_PROFILE_PRO_IQ2_Q2) {
+    const bool native_ep_requested =
+        e->backend == DS4_BACKEND_CUDA && e->tp.active &&
+        !e->tp.tensor_parallel &&
+        e->cuda_ep_session_batch_requested;
+    const bool native_ep_supported =
+        metal_graph_cuda_ep_session_batch_supported(items, count, e);
+
+    /* Delivery 1 keeps Pro EP batches serialized.  Delivery 2 also uses the
+     * ordered path when its explicit gate was requested but the loaded model,
+     * graph mode, or workspace does not satisfy every native invariant.  A
+     * failed admission must happen before any rank enters the first grouped
+     * collective. */
+    if ((!native_ep_supported && native_ep_requested) ||
+        (!native_ep_supported && e->tp.active && !e->tp.tensor_parallel &&
+         e->quant_profile == DS4_QUANT_PROFILE_PRO_IQ2_Q2)) {
         return ds4_sessions_eval_batch_serialized(
                 items, count, commit_checkpoint, err, errlen);
     }
@@ -68413,6 +68964,11 @@ static int ds4_sessions_eval_batch_cuda(ds4_decode_item *items, int count,
     if (e->backend == DS4_BACKEND_CUDA &&
         !ds4_session_is_glm(first) &&
         e->support_kind == DS4_SUPPORT_NONE) {
+        ds4_ep_session_batch_telemetry telemetry = {
+            .enabled = native_ep_supported &&
+                metal_graph_tp_env_flag("DS4_CUDA_EP_PROFILE", false),
+        };
+        const double native_t0 = native_ep_supported ? now_sec() : 0.0;
         bool ok = ds4_gpu_begin_commands() != 0;
         for (int i = 0; ok && i < count; i++) {
             ds4_session *s = items[i].session;
@@ -68424,7 +68980,10 @@ static int ds4_sessions_eval_batch_cuda(ds4_decode_item *items, int count,
         const char *interleave = getenv("DS4_CUDA_SESSION_BATCH_INTERLEAVE");
         const bool use_pipeline = !interleave || !interleave[0] ||
                                   strcmp(interleave, "0") != 0;
-        if (ok && use_pipeline && first->graph.placement) {
+        if (ok && native_ep_supported) {
+            ok = metal_graph_encode_cuda_ep_session_batch(
+                    items, count, &e->model, &e->weights, &telemetry);
+        } else if (ok && use_pipeline && first->graph.placement) {
             ok = metal_graph_encode_session_pipeline_batch(
                     items, count, &e->model, &e->weights);
         } else {
@@ -68451,6 +69010,9 @@ static int ds4_sessions_eval_batch_cuda(ds4_decode_item *items, int count,
                     s->logits,
                     (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
         }
+        if (native_ep_supported) {
+            telemetry.total_ms = (now_sec() - native_t0) * 1000.0;
+        }
         if (!ok) {
             for (int i = 0; i < count; i++) {
                 items[i].session->checkpoint_valid = false;
@@ -68463,6 +69025,26 @@ static int ds4_sessions_eval_batch_cuda(ds4_decode_item *items, int count,
             return 1;
         }
 
+        if (native_ep_supported && telemetry.enabled) {
+            const double empty_fraction = DS4_N_LAYER != 0u
+                ? (double)telemetry.empty_local_layers / DS4_N_LAYER : 0.0;
+            fprintf(stderr,
+                    "ds4: CUDA EP session batch family=%s rank=%u/%u "
+                    "rows=%d active_local_pairs=%llu/%llu "
+                    "empty_rank_fraction=%.6f grouped_kernel_ms=%.3f "
+                    "collective_bytes=%llu collective_ms=%.3f "
+                    "total_ms=%.3f\n",
+                    DS4_MODEL_VARIANT == DS4_VARIANT_PRO ? "pro" : "flash",
+                    first->graph.tp_rank, first->graph.tp_world, count,
+                    (unsigned long long)telemetry.active_local_pairs,
+                    (unsigned long long)telemetry.routed_pairs,
+                    empty_fraction, telemetry.kernel_ms,
+                    (unsigned long long)telemetry.collective_bytes,
+                    telemetry.collective_ms, telemetry.total_ms);
+        }
+#ifdef DS4_TEST_HOOKS
+        if (native_ep_supported) ds4_test_ep_session_batch_evals++;
+#endif
         if (commit_checkpoint) ds4_sessions_commit_decode(items, count);
         return 0;
     }
@@ -68491,6 +69073,10 @@ static int ds4_sessions_eval_batch_cuda(ds4_decode_item *items, int count,
 
 #ifdef DS4_TEST_HOOKS
 static uint64_t ds4_test_mixed_native_evals = 0;
+
+uint64_t ds4_test_ep_session_batch_count(void) {
+    return ds4_test_ep_session_batch_evals;
+}
 
 uint64_t ds4_test_mixed_native_count(void) {
     return ds4_test_mixed_native_evals;
